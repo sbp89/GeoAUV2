@@ -35,6 +35,7 @@ from backend.core.targets_validation import (
     validate_targets_statistically,
 )
 from backend.main import app
+from backend.services.sgc_service import SGCService
 
 
 class TestGeoAuV2CoreAndAPI(unittest.TestCase):
@@ -227,7 +228,7 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         r_health = self.client.get("/api/health")
         self.assertEqual(r_health.status_code, 200)
         self.assertEqual(r_health.json()["system"], "GeoAuV2")
-        self.assertEqual(r_health.json()["version"], "2.3.0")
+        self.assertEqual(r_health.json()["version"], "2.4.0")
 
         r_cat = self.client.get("/api/catalog")
         self.assertEqual(r_cat.status_code, 200)
@@ -304,6 +305,100 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         self.assertIn("usersModal", r_root.text)
         self.assertIn("btnMeasureDist", r_root.text)
         self.assertIn("measureReadoutCard", r_root.text)
+        for clean_id in (
+            "simpleSidebar",
+            "cleanMapBar",
+            "simpleLayersPopover",
+            "simpleHoverBar",
+            "chkGreenfield",
+            "verdictEnvAlert",
+        ):
+            self.assertIn(clean_id, r_root.text)
+
+    def test_v24_lithology_custom_polygon_greenfield_samples_and_runap(self) -> None:
+        # 1. Fertilidad litológica real SGC: arcillas lacustres vs. intrusivo granodiorítico
+        score_lac, cls_lac = SGCService.classify_lithology_fertility(
+            "Q1-l", "Arcillas, turbas y arenas lacustres de sabana", "orogenico_vetas"
+        )
+        score_int, cls_int = SGCService.classify_lithology_fertility(
+            "J-Pi", "Batolito granodiorítico y cuarzodiorita metamorfoseada con filones", "orogenico_vetas"
+        )
+        self.assertLessEqual(score_lac, 0.25)
+        self.assertTrue("Estéril" in cls_lac or "Desfavorable" in cls_lac)
+        self.assertGreaterEqual(score_int, 0.70)
+        self.assertIn("Favorable", cls_int)
+
+        # 2. Cruce ambiental RUNAP marca blancos como ambientalmente restringidos
+        bbox = [-74.72, 7.06, -74.68, 7.10]
+        yy, xx = np.mgrid[0:50, 0:50] / 50.0
+        prosp = np.exp(-(((xx - 0.5) ** 2 + (yy - 0.5) ** 2) / 0.02))
+        mock_runap = {
+            "titulos_vigentes": {"type": "FeatureCollection", "features": []},
+            "solicitudes_vigentes": {"type": "FeatureCollection", "features": []},
+            "areas_protegidas_runap": {
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "properties": {"ap_nombre": "Parque Nacional Prueba", "ap_categoria": "PNN"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[
+                            [-74.71, 7.07], [-74.69, 7.07], [-74.69, 7.09], [-74.71, 7.09], [-74.71, 7.07]
+                        ]],
+                    },
+                }],
+            },
+        }
+        t_runap, _, _ = extract_prioritized_targets(prosp, bbox, threshold=0.68, min_area_ha=1.0, anm_vectors=mock_runap)
+        self.assertGreaterEqual(len(t_runap), 1)
+        self.assertTrue(t_runap[0]["is_env_restricted"])
+        self.assertFalse(t_runap[0]["is_free_area"])
+        self.assertIn("RUNAP", t_runap[0]["legal_state"])
+
+        # 3. Evaluación por polígono personalizado de lote en Segovia
+        poly_feat = {
+            "type": "Feature",
+            "properties": {"name": "Lote Prueba"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                    [-74.708, 7.070],
+                    [-74.688, 7.070],
+                    [-74.688, 7.088],
+                    [-74.708, 7.088],
+                    [-74.708, 7.070],
+                ]],
+            },
+        }
+        r_poly = self.client.post("/api/analyze", json={
+            "lat": 7.079,
+            "lon": -74.698,
+            "polygon_geojson": poly_feat,
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_poly.status_code, 200)
+        d_poly = r_poly.json()
+        self.assertTrue(d_poly["metadata"]["is_custom_polygon"])
+        self.assertGreater(d_poly["metadata"]["roi_area_ha"], 300.0)
+        self.assertIn("subcanopy_corridors", d_poly["raster_overlays"])
+        pb = d_poly["metadata"]["bbox"]
+        for t in d_poly["targets"]:
+            self.assertTrue(pb[0] <= t["lon"] <= pb[2])
+            self.assertTrue(pb[1] <= t["lat"] <= pb[3])
+
+        # 4. Modo Exploración Virgen (greenfield_mode) + muestras reales de campo
+        r_gf = self.client.post("/api/analyze", json={
+            "lat": 7.0792,
+            "lon": -74.6988,
+            "roi_size_km": 4.0,
+            "greenfield_mode": True,
+            "field_samples": [{"lat": 7.0792, "lon": -74.6988, "grade_gt": 4.2, "label": "M1"}],
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_gf.status_code, 200)
+        d_gf = r_gf.json()
+        self.assertTrue(d_gf["metadata"]["greenfield_mode"])
+        self.assertEqual(d_gf["metadata"]["field_samples_count"], 1)
 
     def test_auth_login_and_user_creation_lifecycle(self) -> None:
         # 1. Sin token debe rechazar acceso a /api/auth/me y /api/auth/users

@@ -655,3 +655,32 @@ def render_categorical_png_b64(
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def render_subcanopy_corridors_png_b64(
+    lineament_01: np.ndarray,
+    fault_prox: np.ndarray,
+    evidence_mask: np.ndarray,
+    ndvi: np.ndarray,
+    roi_polygon_mask: np.ndarray | None = None,
+    upscale_to: int = 320,
+) -> str:
+    """
+    Renderiza en color cian-turquesa los corredores estructurales (lineamientos DEM + fallas SGC)
+    ubicados bajo cobertura de bosque denso (diferenciados de la evidencia espectral directa).
+    """
+    under_canopy = (~evidence_mask) & np.isfinite(ndvi) & (ndvi > 0.42)
+    if roi_polygon_mask is not None:
+        under_canopy = under_canopy & roi_polygon_mask
+    corridor = np.clip(0.55 * lineament_01 + 0.45 * fault_prox, 0.0, 1.0)
+    masked_corridor = np.where(under_canopy, corridor, 0.0)
+    val_up, _ = _upscale_scalar_smooth(masked_corridor, upscale_to=upscale_to)
+    rgba = np.zeros((upscale_to, upscale_to, 4), dtype=np.uint8)
+    active = val_up >= 0.56
+    if np.any(active):
+        rel = np.clip((val_up[active] - 0.56) / 0.44, 0.0, 1.0)
+        rgba[active, 0] = 6
+        rgba[active, 1] = np.clip(170 + rel * 65, 0, 255).astype(np.uint8)
+        rgba[active, 2] = 240
+        rgba[active, 3] = np.clip(95 + rel * 115, 0, 215).astype(np.uint8)
+    return _rgba_to_b64_png(rgba)

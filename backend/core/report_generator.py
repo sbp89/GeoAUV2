@@ -156,11 +156,13 @@ def build_standalone_html_report(analysis: Dict[str, Any]) -> str:
 Matriz de Confusión: TP={cm.get('tp', 0)}, FP={cm.get('fp', 0)}, FN={cm.get('fn', 0)}, TN={cm.get('tn', 0)} ·
 F1-Score: {val.get('f1_score', 0)}</p>
 
-<h2>5. Contexto Geológico Oficial (SGC) y Catastro Minero (ANM)</h2>
+<h2>5. Contexto Geológico Oficial (SGC), Catastro Minero (ANM) y Restricción Ambiental (RUNAP)</h2>
 <p><strong>Servicio Geológico Colombiano (SGC):</strong> {sgc.get('fault_count', 0)} fallas cartografiadas (más cercana a {sgc.get('nearest_fault_km', 'N/A')} km),
 {sgc.get('deposit_count', 0)} ocurrencias/yacimientos ({sgc.get('nearest_deposit_name') or 'Sin registro puntual en SGC'}),
+Litología SGC: <strong>{sgc.get('dominant_lithology', 'N/A')}</strong> ({sgc.get('lithology_class', 'Moderada')}),
 Tipología: {sgc.get('deposit_type_detected', 'N/A')}.<br>
-<strong>Agencia Nacional de Minería (ANM):</strong> {legal.get('status_summary', 'Consulta regional completada')}.</p>
+<strong>Agencia Nacional de Minería (ANM):</strong> {legal.get('status_summary', 'Consulta regional completada')}.<br>
+<strong>Restricciones Ambientales (RUNAP):</strong> {legal.get('environmental_alert', 'Sin superposición detectada')}.</p>
 
 <h2>6. Plan Operativo de Exploración Recomendado por Fases</h2>
 {phases_html}

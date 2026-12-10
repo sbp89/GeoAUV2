@@ -80,7 +80,10 @@ class AnalysisRequest(BaseModel):
     validation_buffer_m: float = Field(default=250.0, ge=50.0, le=2000.0)
     known_occurrences: Optional[List[Dict[str, Any]]] = None
 
-    # Persistencia opcional en Supabase
+    # Persistencia opcional en Supabase, Polígono de Lote, Exploración Virgen y Muestras Reales
+    polygon_geojson: Optional[Dict[str, Any]] = None
+    greenfield_mode: bool = False
+    field_samples: Optional[List[Dict[str, Any]]] = None
     save_to_cloud: bool = True
     project_name: Optional[str] = None
 

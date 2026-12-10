@@ -107,9 +107,42 @@ class SGCService:
         return []
 
     @staticmethod
+    def classify_lithology_fertility(
+        simbolo: str,
+        descripcion: str,
+        deposit_model: str = "orogenico_vetas",
+    ) -> Tuple[float, str]:
+        """Evalúa la fertilidad metalogénica real de la unidad litológica SGC según el modelo de oro."""
+        txt = f"{simbolo or ''} {descripcion or ''}".lower()
+        if deposit_model == "aluvial_placer":
+            if any(k in txt for k in ("q-al", "q-t", "qal", "q1-a", "q2-a", "n2-sc", "aluvial", "terraza", "grava", "abanico", "fluvial", "cauce")):
+                return 0.90, "Unidad Aluvial / Terraza Cuaternaria"
+            if any(k in txt for k in ("lacustr", "turba", "diatomea", "q1-l", "q-l", "humedal")):
+                return 0.22, "Cuenca Lacustre / Turbera"
+            return 0.18, "Roca Maciza / Sin Aluvión"
+
+        # Modelos de roca dura (vetas orogénicas, epitermales, pórfidos)
+        if any(k in txt for k in ("lacustr", "turba", "diatomea", "q1-l", "q-l", "evaporit", "sal", "humedal", "arcillas, turbas")):
+            return 0.14, "Cuenca Lacustre / Sedimento Estéril"
+        if any(
+            k in txt
+            for k in (
+                "granodiorit", "tonalit", "monzonit", "diorit", "granit", "pórfid", "porfid",
+                "dacit", "andesit", "riolit", "batolit", "intrusiv", "brech", "esquist",
+                "filit", "cuarcit", "gneis", "anfibolit", "ultram", "gabro", "volc",
+                "basalt", "t-mbg", "j-pi", "meta",
+            )
+        ):
+            return 0.86, "Roca Caja Favorable (Ígnea/Metamórfica)"
+        if any(k in txt for k in ("q-al", "q-t", "qal", "q1-a", "q2-a", "n2-sc", "aluvial", "terraza", "fluvial")):
+            return 0.24, "Sedimentaria / Cobertura Aluvial"
+        return 0.46, "Sedimentaria / Cobertura Moderada"
+
+    @staticmethod
     def get_geological_data(
         bbox: List[float],
         known_occurrences: List[Dict[str, Any]] | None = None,
+        deposit_model: str = "orogenico_vetas",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         center_lon = 0.5 * (bbox[0] + bbox[2])
         center_lat = 0.5 * (bbox[1] + bbox[3])
@@ -141,6 +174,9 @@ class SGCService:
                     "geochemical_anomaly_present": bool(known_occurrences),
                     "metallogenic_belt_name": "Provincia Metalogénica Cordillerana",
                     "favorable_host_rock": "Intrusivos Subvolcánicos y Secuencias Alteradas",
+                    "dominant_lithology": "Secuencia Cordillerana (Fuera de mapa SGC)",
+                    "lithology_fertility_score": 0.55,
+                    "lithology_class": "Moderada",
                     "magnetic_lineament_count": 2 if known_occurrences else 0,
                     "magnetic_lineament_density": 0.36 if known_occurrences else 0.0,
                     "alluvial_geology_present": False,
@@ -152,6 +188,7 @@ class SGCService:
                     "depositos": {"type": "FeatureCollection", "features": occ_feats},
                     "anomalias": {"type": "FeatureCollection", "features": []},
                     "lineamientos_magneticos": {"type": "FeatureCollection", "features": []},
+                    "litologia": {"type": "FeatureCollection", "features": []},
                     "litologia_aluvial": {"type": "FeatureCollection", "features": []},
                 },
             )
@@ -236,16 +273,48 @@ class SGCService:
 
         alluvial_present = False
         alluvial_unit = None
+        lito_enriched: List[Dict[str, Any]] = []
+        fert_scores: List[float] = []
+        dominant_litho = None
+        best_fert_seen = -1.0
+
         for lito in litologia_features:
-            props = lito.get("properties") or {}
+            props = dict(lito.get("properties") or {})
             uc = str(props.get("SimboloUC") or props.get("SIMBOLO") or "")
             desc = str(props.get("Descripcion") or props.get("DESCRIPCION") or "")
-            if any(k in uc for k in ("Q-al", "Q-t", "Qal", "N2-Sc", "Q1", "Q2")) or any(
+            fert_score, fert_lbl = SGCService.classify_lithology_fertility(uc, desc, deposit_model)
+            fert_scores.append(fert_score)
+            props["fertility_score"] = fert_score
+            props["fertility_label"] = fert_lbl
+            lito_enriched.append({
+                "type": "Feature",
+                "properties": props,
+                "geometry": lito.get("geometry"),
+            })
+            if fert_score > best_fert_seen:
+                best_fert_seen = fert_score
+                dominant_litho = f"{uc}: {desc[:72]}".strip(": ")
+
+            if any(k in uc for k in ("Q-al", "Q-t", "Qal", "N2-Sc", "Q1-a", "Q2-a")) or any(
                 k in desc.lower() for k in ("aluvial", "terraza", "llanura aluvial", "fluvial", "gravas")
             ):
-                alluvial_present = True
-                alluvial_unit = f"{uc}: {desc[:68]}".strip(": ")
-                break
+                if "lacustr" not in desc.lower() and "turba" not in desc.lower():
+                    alluvial_present = True
+                    if alluvial_unit is None:
+                        alluvial_unit = f"{uc}: {desc[:68]}".strip(": ")
+
+        if fert_scores:
+            litho_score_mean = round(sum(fert_scores) / len(fert_scores), 3)
+            if litho_score_mean >= 0.65:
+                litho_class = "Favorable"
+            elif litho_score_mean <= 0.25:
+                litho_class = "Desfavorable / Lacustre"
+            else:
+                litho_class = "Moderada"
+        else:
+            litho_score_mean = 0.50
+            litho_class = "Moderada"
+            dominant_litho = dominant_litho or "No cartografiada en SGC (Evaluación neutral)"
 
         if alluvial_present or has_alluvial:
             dep_detected = (
@@ -268,7 +337,10 @@ class SGCService:
             "known_gold_grade_gt": known_grade,
             "geochemical_anomaly_present": len(anomalias_features) > 0,
             "metallogenic_belt_name": belt_name,
-            "favorable_host_rock": host_rock,
+            "favorable_host_rock": host_rock or dominant_litho,
+            "dominant_lithology": dominant_litho,
+            "lithology_fertility_score": litho_score_mean,
+            "lithology_class": litho_class,
             "magnetic_lineament_count": len(lineamientos_features),
             "magnetic_lineament_density": calculate_line_density(lineamientos_features, bbox),
             "alluvial_geology_present": alluvial_present,
@@ -280,6 +352,7 @@ class SGCService:
             "depositos": {"type": "FeatureCollection", "features": depositos_features},
             "anomalias": {"type": "FeatureCollection", "features": anomalias_features},
             "lineamientos_magneticos": {"type": "FeatureCollection", "features": lineamientos_features},
-            "litologia_aluvial": {"type": "FeatureCollection", "features": litologia_features[:20]},
+            "litologia": {"type": "FeatureCollection", "features": lito_enriched[:25]},
+            "litologia_aluvial": {"type": "FeatureCollection", "features": lito_enriched[:20]},
         }
         return metrics, vectors

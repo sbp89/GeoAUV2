@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 
 APP_NAME = "GeoAuV2"
 APP_TITLE = "GeoAuV2 — Plataforma Inteligente de Prospección Aurífera"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 SERVER_PORT = int(os.getenv("PORT", "8000"))
@@ -68,6 +68,12 @@ ANM_SOLICITUDES_URLS: List[str] = [
 ]
 ANM_RESERVA_URLS: List[str] = [
     "https://geo.anm.gov.co/webgis/rest/services/ANM/ServiciosANM/MapServer/11",
+]
+ANM_INDIGENA_URLS: List[str] = [
+    "https://geo.anm.gov.co/webgis/rest/services/ANM/ServiciosANM/MapServer/6",
+]
+RUNAP_URLS: List[str] = [
+    "https://mapas.parquesnacionales.gov.co/arcgis/rest/services/pnn/runap/MapServer/0",
 ]
 
 ANM_TITULOS_URL = ANM_TITULOS_URLS[0]

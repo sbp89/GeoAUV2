@@ -320,22 +320,29 @@ def fetch_sentinel2_l2a_cog_cube(
 
         scl_1 = np.nan_to_num(primary_data["SCL"], nan=0.0).round().astype(int)
         # Clases defectuosas/nubes/sombras de nube ESA SCL: 0=NoData, 1=Saturado, 3=Sombra Nube, 8/9=Nube, 10=Cirro, 11=Nieve
-        cloud_or_bad_1 = np.isin(scl_1, [0, 1, 3, 8, 9, 10, 11])
-        cloud_pct_initial = 100.0 * float(np.mean(cloud_or_bad_1))
+        cloud_or_bad = np.isin(scl_1, [0, 1, 3, 8, 9, 10, 11])
+        cloud_pct = 100.0 * float(np.mean(cloud_or_bad))
         scenes_composited = 1
 
-        # Si hay parches nubosos (>8%) y contamos con una 2da escena limpia, rellenar píxeles nubosos con reflectancia real
-        if cloud_pct_initial > 8.0 and len(stac_features) >= 2:
-            sec_data = _load_single_feature(stac_features[1])
-            if sec_data is not None:
+        # Composición multitemporal automática sobre hasta 3 escenas adicionales (total 4) si persisten nubes (> 5%)
+        if cloud_pct > 5.0 and len(stac_features) >= 2:
+            for extra_feat in stac_features[1:4]:
+                if cloud_pct <= 3.0:
+                    break
+                sec_data = _load_single_feature(extra_feat)
+                if sec_data is None:
+                    continue
                 scl_2 = np.nan_to_num(sec_data["SCL"], nan=0.0).round().astype(int)
                 clean_2 = ~np.isin(scl_2, [0, 1, 3, 8, 9, 10, 11])
-                patch_mask = cloud_or_bad_1 & clean_2
+                patch_mask = cloud_or_bad & clean_2
                 if np.any(patch_mask):
                     for k in ("S2_B2", "S2_B3", "S2_B4", "S2_B8", "S2_B8A", "S2_B11", "S2_B12"):
                         primary_data[k] = np.where(patch_mask, sec_data[k], primary_data[k])
                     primary_data["SCL"] = np.where(patch_mask, sec_data["SCL"], primary_data["SCL"])
-                    scenes_composited = 2
+                    scenes_composited += 1
+                    scl_now = np.nan_to_num(primary_data["SCL"], nan=0.0).round().astype(int)
+                    cloud_or_bad = np.isin(scl_now, [0, 1, 3, 8, 9, 10, 11])
+                    cloud_pct = 100.0 * float(np.mean(cloud_or_bad))
 
         scl_final = np.nan_to_num(primary_data["SCL"], nan=0.0).round().astype(int)
         cloud_final_mask = np.isin(scl_final, [0, 1, 3, 8, 9, 10, 11])

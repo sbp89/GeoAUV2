@@ -7,10 +7,14 @@ Favorabilidad Mineral Ponderada, Prospectividad Aurífera Integrada y Plan Explo
   nubes SCL e infraestructura urbana sin inventar polígonos estructurales bajo dosel).
 - Rechazo automático de cuerpos marinos abiertos (0% potencial aurífero).
 """
+import math
 from typing import Any, Dict, List, Tuple
 import numpy as np
+from PIL import Image, ImageDraw
+from scipy.ndimage import distance_transform_edt, gaussian_filter
 
 from backend.config import DEPOSIT_MODELS
+from backend.services.sgc_service import SGCService
 
 
 # Rangos empíricos de percentil P90 de cocientes crudos (estéril -> mineralizado)
@@ -117,6 +121,153 @@ def compute_mineral_favorability(
     return np.clip(fav, 0.0, 1.0), norm_w, weight_source
 
 
+def rasterize_sgc_spatial_fields(
+    bbox: List[float],
+    grid_size: int,
+    sgc_vectors: Dict[str, Any] | None,
+    deposit_model: str = "orogenico_vetas",
+    default_litho_fertility: float = 0.50,
+) -> Dict[str, np.ndarray]:
+    """
+    Rasteriza espacialmente las capas vectoriales oficiales del SGC píxel a píxel:
+    - `fault_prox`: decaimiento métrico desde fallas SGC (`exp(-d_m / 650)`).
+    - `fault_intersection`: cruces o ramales entre >= 2 fallas distintas (< 450 m).
+    - `mag_prox`: proximidad a lineamientos magnéticos SGC.
+    - `geochem_prox`: proximidad a anomalías geoquímicas SGC.
+    - `litho_fertility`: fertilidad real de roca caja según polígonos litológicos SGC.
+    """
+    min_lon, min_lat, max_lon, max_lat = bbox
+    lon_span = max(max_lon - min_lon, 1e-6)
+    lat_span = max(max_lat - min_lat, 1e-6)
+    mid_lat = 0.5 * (min_lat + max_lat)
+    px_w_m = (lon_span * 111320.0 * max(math.cos(math.radians(mid_lat)), 0.1)) / max(grid_size, 1)
+    px_h_m = (lat_span * 111320.0) / max(grid_size, 1)
+    px_m = 0.5 * (px_w_m + px_h_m)
+
+    def _to_px(lon_v: float, lat_v: float) -> Tuple[float, float]:
+        x = ((lon_v - min_lon) / lon_span) * (grid_size - 1)
+        y = ((max_lat - lat_v) / lat_span) * (grid_size - 1)
+        return x, y
+
+    vecs = sgc_vectors or {}
+
+    # 1. Fallas e Intersecciones Estructurales
+    fallas = (vecs.get("fallas") or {}).get("features") or []
+    min_fault_dist_m = np.full((grid_size, grid_size), 1e6, dtype=np.float64)
+    near_fault_count = np.zeros((grid_size, grid_size), dtype=np.int32)
+    any_fault_drawn = False
+
+    for feat in fallas[:45]:
+        geom = feat.get("geometry") or {}
+        gtype = geom.get("type", "")
+        coords = geom.get("coordinates") or []
+        lines = [coords] if gtype == "LineString" else (coords if gtype == "MultiLineString" else [])
+        img_tr = Image.new("L", (grid_size, grid_size), 0)
+        draw_tr = ImageDraw.Draw(img_tr)
+        drawn_here = False
+        for line in lines:
+            if len(line) < 2:
+                continue
+            pts_px = [_to_px(float(p[0]), float(p[1])) for p in line if len(p) >= 2]
+            if len(pts_px) >= 2:
+                draw_tr.line(pts_px, fill=1, width=1)
+                drawn_here = True
+        if drawn_here:
+            tr_mask = np.asarray(img_tr, dtype=bool)
+            if np.any(tr_mask):
+                any_fault_drawn = True
+                d_m = distance_transform_edt(~tr_mask) * px_m
+                min_fault_dist_m = np.minimum(min_fault_dist_m, d_m)
+                near_fault_count += (d_m <= 450.0).astype(np.int32)
+
+    if any_fault_drawn:
+        fault_prox = np.exp(-min_fault_dist_m / 650.0)
+        inter_raw = np.clip((near_fault_count - 1.0) / 2.0, 0.0, 1.0)
+        fault_intersection = np.clip(gaussian_filter(inter_raw, sigma=0.8), 0.0, 1.0)
+    else:
+        fault_prox = np.zeros((grid_size, grid_size), dtype=np.float64)
+        fault_intersection = np.zeros((grid_size, grid_size), dtype=np.float64)
+
+    # 2. Lineamientos Magnéticos SGC
+    mags = (vecs.get("lineamientos_magneticos") or {}).get("features") or []
+    img_mag = Image.new("L", (grid_size, grid_size), 0)
+    draw_mag = ImageDraw.Draw(img_mag)
+    has_mag = False
+    for feat in mags[:40]:
+        geom = feat.get("geometry") or {}
+        gtype = geom.get("type", "")
+        coords = geom.get("coordinates") or []
+        lines = [coords] if gtype == "LineString" else (coords if gtype == "MultiLineString" else [])
+        for line in lines:
+            pts_px = [_to_px(float(p[0]), float(p[1])) for p in line if len(p) >= 2]
+            if len(pts_px) >= 2:
+                draw_mag.line(pts_px, fill=1, width=1)
+                has_mag = True
+    if has_mag and np.any(np.asarray(img_mag, dtype=bool)):
+        d_mag_m = distance_transform_edt(~np.asarray(img_mag, dtype=bool)) * px_m
+        mag_prox = np.exp(-d_mag_m / 900.0)
+    else:
+        mag_prox = np.zeros((grid_size, grid_size), dtype=np.float64)
+
+    # 3. Anomalías Geoquímicas SGC
+    anoms = (vecs.get("anomalias") or {}).get("features") or []
+    anom_mask = np.zeros((grid_size, grid_size), dtype=bool)
+    has_anom = False
+    for feat in anoms[:60]:
+        geom = feat.get("geometry") or {}
+        coords = geom.get("coordinates") or []
+        if geom.get("type") == "Point" and len(coords) >= 2:
+            x, y = _to_px(float(coords[0]), float(coords[1]))
+            ix, iy = int(round(x)), int(round(y))
+            if 0 <= ix < grid_size and 0 <= iy < grid_size:
+                anom_mask[iy, ix] = True
+                has_anom = True
+    if has_anom:
+        d_anom_m = distance_transform_edt(~anom_mask) * px_m
+        geochem_prox = np.exp(-d_anom_m / 950.0)
+    else:
+        geochem_prox = np.zeros((grid_size, grid_size), dtype=np.float64)
+
+    # 4. Fertilidad Litológica Real por Polígono SGC
+    lito_feats = (vecs.get("litologia") or {}).get("features") or []
+    init_val = int(round(np.clip(default_litho_fertility, 0.05, 0.98) * 255.0))
+    img_lito = Image.new("L", (grid_size, grid_size), init_val)
+    draw_lito = ImageDraw.Draw(img_lito)
+    # Ordenar ascendente para que unidades ígneas/metamórficas o aluviones mapeados prevalezcan donde se traslapan
+    scored_polys: List[Tuple[float, Any]] = []
+    for feat in lito_feats:
+        props = feat.get("properties") or {}
+        f_score = props.get("fertility_score")
+        if f_score is None:
+            uc = str(props.get("SimboloUC") or props.get("SIMBOLO") or "")
+            desc = str(props.get("Descripcion") or props.get("DESCRIPCION") or "")
+            f_score, _ = SGCService.classify_lithology_fertility(uc, desc, deposit_model)
+        scored_polys.append((float(f_score), feat.get("geometry") or {}))
+
+    scored_polys.sort(key=lambda item: item[0])
+    for f_score, geom in scored_polys:
+        gtype = geom.get("type", "")
+        coords = geom.get("coordinates") or []
+        polys = [coords] if gtype == "Polygon" else (coords if gtype == "MultiPolygon" else [])
+        fill_v = int(round(np.clip(f_score, 0.05, 0.98) * 255.0))
+        for poly_rings in polys:
+            if not poly_rings:
+                continue
+            outer = [_to_px(float(p[0]), float(p[1])) for p in poly_rings[0] if len(p) >= 2]
+            if len(outer) >= 3:
+                draw_lito.polygon(outer, fill=fill_v)
+
+    litho_fertility = np.clip(np.asarray(img_lito, dtype=np.float64) / 255.0, 0.05, 0.98)
+
+    return {
+        "fault_prox": fault_prox,
+        "fault_intersection": fault_intersection,
+        "mag_prox": mag_prox,
+        "geochem_prox": geochem_prox,
+        "litho_fertility": litho_fertility,
+    }
+
+
 def _build_color_scale_and_verdict(
     prosp_grid: np.ndarray,
     evidence_mask: np.ndarray,
@@ -124,28 +275,30 @@ def _build_color_scale_and_verdict(
     roi_area_ha: float,
     is_open_ocean: bool = False,
     is_negative_control: bool = False,
+    roi_polygon_mask: np.ndarray | None = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Traduce la matriz técnica de prospectividad [0..1] y el índice MPI [0..100] a:
     1) Escala visual unificada de 5 colores (Rojo, Naranja, Amarillo, Verde, Transparente) con % y hectáreas.
     2) Veredicto directo en lenguaje cotidiano sobre si existe o no evidencia de depósitos de oro.
     """
-    total_px = max(int(prosp_grid.size), 1)
-    obs_px = int(np.sum(evidence_mask))
-    valid = np.isfinite(prosp_grid)
+    domain = roi_polygon_mask if roi_polygon_mask is not None else np.ones(prosp_grid.shape, dtype=bool)
+    total_px = max(int(np.sum(domain)), 1)
+    obs_px = int(np.sum(evidence_mask & domain))
+    valid = np.isfinite(prosp_grid) & domain
 
     if is_open_ocean:
         m_muy = np.zeros_like(valid, dtype=bool)
         m_alta = np.zeros_like(valid, dtype=bool)
         m_media = np.zeros_like(valid, dtype=bool)
         m_baja = np.zeros_like(valid, dtype=bool)
-        m_sin = np.ones_like(valid, dtype=bool)
+        m_sin = domain.copy()
     else:
         m_muy = valid & (prosp_grid >= 0.80)
         m_alta = valid & (prosp_grid >= 0.68) & (prosp_grid < 0.80)
         m_media = valid & (prosp_grid >= 0.55) & (prosp_grid < 0.68)
         m_baja = valid & (prosp_grid >= 0.36) & (prosp_grid < 0.55)
-        m_sin = ~(m_muy | m_alta | m_media | m_baja)
+        m_sin = domain & (~(m_muy | m_alta | m_media | m_baja))
 
     specs = [
         (
@@ -304,16 +457,26 @@ def compute_integrated_prospectivity(
     alluvial_active_pct: float = 0.0,
     strict_evidence_mask: bool = True,
     roi_area_ha: float = 1600.0,
+    sgc_spatial: Dict[str, np.ndarray] | None = None,
+    greenfield_mode: bool = False,
+    roi_polygon_mask: np.ndarray | None = None,
+    field_samples_prox: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    Combina Favorabilidad Espectral + Control Morfoestructural DEM + Evidencia Oficial SGC + Geofísica
+    Combina Favorabilidad Espectral + Control Morfoestructural DEM + Evidencia Espacial SGC + Geofísica
     en el Mapa de Prospectividad Aurífera Integrada y puntaje MPI [0..100].
     - `alluvial_power` sólo se integra en `deposit_model == 'aluvial_placer'` (cero contaminación en roca dura).
     - `strict_evidence_mask=True` conserva `NaN` en zonas sin roca/sedimento observable (bosque denso, nubes, techos).
+    - `greenfield_mode=True` elimina el sesgo de cercanía a minas ya registradas para exploración virgen.
     """
     h, w = favorability_01.shape
     model_cfg = DEPOSIT_MODELS.get(deposit_model, DEPOSIT_MODELS["orogenico_vetas"])
-    iw = integrated_weights or model_cfg["integrated_weights"]
+    if integrated_weights:
+        iw = integrated_weights
+    elif greenfield_mode:
+        iw = {"favorability": 0.54, "structural": 0.30, "geological_sgc": 0.06, "geophysical": 0.10}
+    else:
+        iw = model_cfg["integrated_weights"]
     w_sum = sum(iw.values()) or 1.0
     w_fav = iw.get("favorability", 0.42) / w_sum
     w_str = iw.get("structural", 0.26) / w_sum
@@ -330,6 +493,7 @@ def compute_integrated_prospectivity(
             roi_area_ha=roi_area_ha,
             is_open_ocean=True,
             is_negative_control=False,
+            roi_polygon_mask=roi_polygon_mask,
         )
         return marine_grid, {
             "mpi": 2.0,
@@ -342,6 +506,9 @@ def compute_integrated_prospectivity(
             "prospectivity_p90": 0.03,
             "observable_coverage_pct": 0.0,
             "strict_evidence_mask": strict_evidence_mask,
+            "greenfield_mode": greenfield_mode,
+            "lithology_class": "Marino / Estéril",
+            "dominant_lithology": "Cuerpo de Agua Oceánico",
             "color_scale_tiers": tiers,
             "gold_verdict": verdict,
             "component_scores": {
@@ -360,36 +527,65 @@ def compute_integrated_prospectivity(
 
     # Aislamiento estricto: el régimen geomorfológico de baja pendiente sólo aplica a placeres aluviales
     is_alluvial_model = deposit_model == "aluvial_placer"
+    fault_prox = sgc_spatial.get("fault_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    fault_inter = sgc_spatial.get("fault_intersection") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    mag_prox = sgc_spatial.get("mag_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    geochem_prox = sgc_spatial.get("geochem_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    default_lito = float(sgc_metrics.get("lithology_fertility_score", 0.50))
+    litho_fert = sgc_spatial.get("litho_fertility") if sgc_spatial else np.full((h, w), default_lito, dtype=np.float64)
 
     if is_alluvial_model:
         slope_factor = np.clip(1.0 - (slope_deg / 14.0), 0.06, 1.0)
         structural_grid = 0.70 * slope_factor + 0.30 * lineament_01
     else:
         slope_factor = np.clip(slope_deg / 32.0, 0.10, 1.0)
-        structural_grid = 0.72 * lineament_01 + 0.28 * slope_factor
+        structural_grid = np.clip(
+            0.54 * lineament_01 + 0.22 * slope_factor + 0.16 * fault_prox + 0.08 * fault_inter,
+            0.0,
+            1.0,
+        )
 
-    # Puntaje geocientífico regional SGC [0..1]
-    sgc_score = 0.24
-    if sgc_metrics.get("deposit_count", 0) > 0:
-        sgc_score += min(0.40, 0.18 + 0.06 * sgc_metrics["deposit_count"])
-    if sgc_metrics.get("fault_count", 0) > 0:
-        sgc_score += min(0.22, 0.08 + 0.04 * sgc_metrics["fault_count"])
-    if sgc_metrics.get("geochemical_anomaly_present"):
-        sgc_score += 0.14
-    if sgc_metrics.get("alluvial_geology_present") and is_alluvial_model:
-        sgc_score += 0.22
+    # Campo geocientífico espacial SGC píxel a píxel [0..1] (fallas, intersecciones, litología real, geoquímica)
+    litho_class = str(sgc_metrics.get("lithology_class", "Moderada"))
+    is_sterile_basin = (not is_alluvial_model) and (litho_class == "Desfavorable / Lacustre")
+
+    if greenfield_mode:
+        sgc_base = 0.22
+        sgc_grid = np.clip(
+            0.46 * litho_fert + 0.28 * fault_prox + 0.16 * fault_inter + 0.10 * sgc_base,
+            0.06,
+            0.94,
+        )
+    else:
+        dep_bonus = min(0.30, 0.14 + 0.05 * sgc_metrics.get("deposit_count", 0)) if sgc_metrics.get("deposit_count", 0) > 0 else 0.0
+        anom_bonus = 0.12 if sgc_metrics.get("geochemical_anomaly_present") else 0.0
+        aluv_bonus = 0.18 if (sgc_metrics.get("alluvial_geology_present") and is_alluvial_model) else 0.0
+        sgc_grid = np.clip(
+            0.38 * litho_fert
+            + 0.22 * fault_prox
+            + 0.10 * fault_inter
+            + 0.12 * geochem_prox
+            + dep_bonus
+            + anom_bonus
+            + aluv_bonus,
+            0.06,
+            0.98,
+        )
+
     if is_negative_control:
-        sgc_score = 0.10
-    sgc_score = float(np.clip(sgc_score, 0.05, 0.98))
+        sgc_grid = np.full((h, w), 0.10, dtype=np.float64)
 
     mag_cnt = sgc_metrics.get("magnetic_lineament_count", 0)
-    geophys_base = min(0.88, 0.34 + 0.10 * mag_cnt) if mag_cnt > 0 else (0.14 if is_negative_control else 0.42)
-    geophys_grid = np.clip(0.65 * geophys_base + 0.35 * lineament_01, 0.0, 1.0)
+    geophys_base = min(0.84, 0.34 + 0.08 * mag_cnt) if mag_cnt > 0 else (0.14 if is_negative_control else 0.40)
+    geophys_grid = np.clip(0.45 * geophys_base + 0.30 * lineament_01 + 0.25 * mag_prox, 0.0, 1.0)
 
     valid_fav_mask = np.isfinite(favorability_01)
     valid_fav = favorability_01[valid_fav_mask]
     fav_fallback = float(np.median(valid_fav)) * 0.65 if valid_fav.size > 0 else 0.18
     fav_work = np.where(valid_fav_mask, favorability_01, fav_fallback)
+
+    if field_samples_prox is not None and np.any(field_samples_prox > 0.05):
+        fav_work = np.clip(0.84 * fav_work + 0.16 * np.maximum(fav_work, field_samples_prox), 0.0, 1.0)
 
     # Integración exclusiva de placeres aluviales cuando el modelo geológico seleccionado es `aluvial_placer`
     alluvial_obs_mask = np.zeros((h, w), dtype=bool)
@@ -403,29 +599,43 @@ def compute_integrated_prospectivity(
         )
 
     evidence_mask = valid_fav_mask | alluvial_obs_mask
-    observable_pct = round(100.0 * float(np.sum(evidence_mask)) / max(evidence_mask.size, 1), 2)
+    if roi_polygon_mask is not None:
+        evidence_mask = evidence_mask & roi_polygon_mask
+        domain_px = max(int(np.sum(roi_polygon_mask)), 1)
+        observable_pct = round(100.0 * float(np.sum(evidence_mask)) / domain_px, 2)
+    else:
+        observable_pct = round(100.0 * float(np.sum(evidence_mask)) / max(evidence_mask.size, 1), 2)
 
     s_linear = (
         w_fav * fav_work
         + w_str * structural_grid
-        + w_sgc * (0.52 * sgc_score + 0.48 * fav_work)
+        + w_sgc * (0.55 * sgc_grid + 0.45 * fav_work)
         + w_geo * geophys_grid
     )
-    # En operador difuso ponderamos la estructura por evidencia espectral mínima para impedir que DEM solo infle zonas estériles
+    # Compuerta espectral + control litológico real: nunca infla zonas lacustres estériles ni roca sin alteración
     spec_gate = np.clip(fav_work / 0.55, 0.25, 1.0)
     s_fuzzy_sum = 1.0 - (
         (1.0 - 0.84 * fav_work)
         * (1.0 - 0.56 * structural_grid * spec_gate)
-        * (1.0 - 0.50 * sgc_score * spec_gate)
+        * (1.0 - 0.50 * sgc_grid * spec_gate)
     )
     prosp_raw = np.clip((s_fuzzy_sum ** 0.78) * (np.maximum(s_linear, 0.01) ** 0.22), 0.0, 1.0)
+
+    # Atenuación geológica física en cuencas lacustres/arcillas estériles (p. ej. Q1-l) sin hardcode geográfico
+    if is_sterile_basin:
+        prosp_raw = np.clip(prosp_raw * np.clip(0.38 + 0.52 * litho_fert, 0.40, 0.72), 0.0, 0.44)
     if is_negative_control:
         prosp_raw = np.clip(s_linear * 0.40, 0.0, 0.42)
 
     if strict_evidence_mask:
         prosp_grid = np.where(evidence_mask, prosp_raw, np.nan)
+    elif roi_polygon_mask is not None:
+        prosp_grid = np.where(roi_polygon_mask, prosp_raw, np.nan)
     else:
         prosp_grid = prosp_raw
+
+    sgc_eval_grid = sgc_grid[evidence_mask] if int(np.sum(evidence_mask)) >= 8 else sgc_grid.ravel()
+    sgc_score = float(np.percentile(sgc_eval_grid, 80)) if sgc_eval_grid.size > 0 else float(default_lito)
 
     if int(np.sum(evidence_mask)) >= 8:
         eval_pixels = prosp_raw[evidence_mask]
@@ -435,7 +645,9 @@ def compute_integrated_prospectivity(
         prosp_p90 = float(np.percentile(eval_pixels, 90))
         prosp_p85 = float(np.percentile(eval_pixels, 85))
         prosp_mean = float(np.mean(eval_pixels))
-        mpi_raw = (0.48 * prosp_p95 + 0.32 * prosp_p85 + 0.20 * sgc_score) * 100.0
+        sgc_weight_mpi = 0.08 if greenfield_mode else 0.20
+        p_w = 1.0 - sgc_weight_mpi
+        mpi_raw = ((0.60 * p_w) * prosp_p95 + (0.40 * p_w) * prosp_p85 + sgc_weight_mpi * sgc_score) * 100.0
         spec_comp = round(float(np.percentile(fav_eval, 85)) * 100.0, 1)
     else:
         fav_mean = 0.0
@@ -444,6 +656,8 @@ def compute_integrated_prospectivity(
         mpi_raw = max(8.0, 22.0 * sgc_score)
         spec_comp = 0.0
 
+    if is_sterile_basin:
+        mpi_raw = min(mpi_raw, 28.0)
     if is_negative_control:
         mpi_raw = min(mpi_raw, 24.5)
     mpi = round(float(np.clip(mpi_raw, 4.0, 98.5)), 2)
@@ -470,9 +684,11 @@ def compute_integrated_prospectivity(
         mpi=mpi,
         roi_area_ha=roi_area_ha,
         is_open_ocean=False,
-        is_negative_control=is_negative_control,
+        is_negative_control=is_negative_control or is_sterile_basin,
+        roi_polygon_mask=roi_polygon_mask,
     )
 
+    dom_mask = roi_polygon_mask if roi_polygon_mask is not None else np.ones((h, w), dtype=bool)
     summary = {
         "mpi": mpi,
         "classification_code": cls_code,
@@ -484,13 +700,16 @@ def compute_integrated_prospectivity(
         "prospectivity_p90": round(prosp_p90, 4),
         "observable_coverage_pct": observable_pct,
         "strict_evidence_mask": strict_evidence_mask,
+        "greenfield_mode": greenfield_mode,
+        "lithology_class": litho_class,
+        "dominant_lithology": sgc_metrics.get("dominant_lithology", "No cartografiada"),
         "color_scale_tiers": color_scale_tiers,
         "gold_verdict": gold_verdict,
         "component_scores": {
             "spectral": spec_comp,
-            "structural": round(float(np.percentile(structural_grid, 85)) * 100.0, 1),
+            "structural": round(float(np.percentile(structural_grid[dom_mask], 85)) * 100.0, 1),
             "geological_sgc": round(sgc_score * 100.0, 1),
-            "geophysical": round(float(np.percentile(geophys_grid, 80)) * 100.0, 1),
+            "geophysical": round(float(np.percentile(geophys_grid[dom_mask], 80)) * 100.0, 1),
         },
         "integrated_weights_normalized": {
             "favorability": round(w_fav, 3),

@@ -20,7 +20,7 @@
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">Au</div>
         <div>
-          <div class="brand-title">GeoAuV2 <span class="badge-version">v2.3</span></div>
+          <div class="brand-title">GeoAuV2 <span class="badge-version">v2.4</span></div>
           <div class="brand-sub" data-i18n="subtitle">Detector Satelital de Depósitos de Oro por Escala de Colores</div>
         </div>
       </div>
@@ -81,9 +81,131 @@
     </div>
   </header>
 
-  <!-- Escenario Principal: Riel 9 Pasos + Panel Técnico + Mapa Sin Nubes + Drawer Ejecutivo -->
+  <!-- Escenario Principal: Interfaz Limpia (Simple) + Visor Sin Nubes + Drawer Resultados -->
   <main class="workspace" id="mainWorkspace">
-    <!-- Riel Vertical de Flujo Geocientífico -->
+    <!-- Sidebar Limpio Predeterminado Estilo GeoAu -->
+    <aside class="simple-sidebar simple-ui" id="simpleSidebar" aria-label="Configuración rápida de estudio aurífero">
+      <div class="simple-sb-head">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">Au</div>
+          <div>
+            <div class="brand-title">GeoAuV2 <span class="badge-version">v2.4</span></div>
+            <div class="brand-sub">Estudio Satelital de Depósitos de Oro</div>
+          </div>
+        </div>
+        <button type="button" id="btnCloseSimpleSidebar" class="btn-icon" title="Ocultar panel lateral">✕</button>
+      </div>
+
+      <div class="simple-sb-body">
+        <section class="simple-step-block">
+          <div class="row-between">
+            <h3>🔍 1. ¿Dónde quiere buscar?</h3>
+            <button type="button" id="btnSimpleGps" class="btn-xs" title="Centrar en mi ubicación GPS">📍 Mi GPS</button>
+          </div>
+          <div class="simple-search-box">
+            <input
+              type="text"
+              id="inpSimpleSearch"
+              autocomplete="off"
+              placeholder="Municipio, río, vereda o lat, lon..."
+              aria-label="Buscar lugar o coordenada GPS"
+            />
+            <div id="simpleSearchDropdown" class="search-dropdown hidden" role="listbox"></div>
+          </div>
+          <div class="quick-chips" id="simpleZoneChips">
+            <button type="button" class="chip-btn" data-preset="segovia">⛏️ Segovia</button>
+            <button type="button" class="chip-btn" data-preset="buritica">⛰️ Buriticá</button>
+            <button type="button" class="chip-btn" data-preset="san_lucas">💎 San Lucas</button>
+            <button type="button" class="chip-btn" data-preset="bajo_cauca">🌊 Nechí</button>
+            <button type="button" class="chip-btn" data-preset="choco_quito">🛶 Chocó</button>
+            <button type="button" class="chip-btn" data-preset="marmato">🔥 Marmato</button>
+            <button type="button" class="chip-btn" data-preset="bogota_control">🧪 Sin Oro</button>
+          </div>
+        </section>
+
+        <section class="simple-step-block">
+          <h3>📐 2. Área a Evaluar</h3>
+          <div class="seg-toggle" role="tablist">
+            <button type="button" id="btnAreaSquare" class="seg-btn active">Cuadrante</button>
+            <button type="button" id="btnAreaPolygon" class="seg-btn">Mi Lote / Finca</button>
+          </div>
+
+          <div id="areaSquareControls" class="area-mode-box">
+            <label>Tamaño del Cuadrante
+              <select id="selSimpleRoiKm">
+                <option value="2">2 × 2 km (400 ha · Detalle)</option>
+                <option value="4" selected>4 × 4 km (1.600 ha · Estándar)</option>
+                <option value="8">8 × 8 km (6.400 ha · Regional)</option>
+              </select>
+            </label>
+            <small id="simpleCoordsHint" class="mono muted-note">Centro actual: 7.0792, -74.6988 (clic en mapa para mover)</small>
+          </div>
+
+          <div id="areaPolygonControls" class="area-mode-box hidden">
+            <div class="btn-row" style="margin:0;">
+              <button type="button" id="btnDrawPolygon" class="btn-small" style="flex:1;justify-content:center;">✏️ Dibujar Lote</button>
+              <button type="button" id="btnUploadPoly" class="btn-small" style="flex:1;justify-content:center;">📁 .KML / .GeoJSON</button>
+              <input type="file" id="inpPolyFile" accept=".kml,.geojson,.json" hidden />
+            </div>
+            <div class="poly-status-row">
+              <span id="polyStatusChip" class="poly-chip">Sin lote dibujado aún</span>
+              <button type="button" id="btnClearPoly" class="btn-xs hidden" title="Borrar polígono del lote">✕</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="simple-step-block">
+          <h3>🪨 3. Tipo de Oro</h3>
+          <select id="selSimpleGoldType" aria-label="Tipo de Oro a Buscar">
+            <option value="orogenico_vetas">⛏️ Oro en Montaña / Vetas (Filones)</option>
+            <option value="aluvial_placer">🌊 Oro en Ríos / Aluvial (Terrazas)</option>
+            <option value="epitermal_bs">🌋 Oro Epitermal (Baja Sulfuración)</option>
+            <option value="epitermal_as">🔥 Oro Epitermal (Alta Sulfuración)</option>
+            <option value="porfido_au_cu">⛰️ Pórfido Aurífero Au-Cu</option>
+          </select>
+
+          <button type="button" id="btnSimpleRun" class="btn-primary simple-run-btn">
+            <span class="pulse-dot"></span>
+            <span>⚡ Estudiar Depósitos de Oro</span>
+          </button>
+        </section>
+
+        <details class="simple-accordion" id="simpleOptionsAccordion">
+          <summary>⚙️ Opciones Avanzadas y Muestras de Campo</summary>
+          <div class="simple-acc-body">
+            <label class="chk-row" title="Evalúa geología y satélite sin penalizar si el área no tiene minas registradas en SGC">
+              <input type="checkbox" id="chkGreenfield" />
+              <span>🌲 Exploración Virgen (sin sesgo por ausencia de minas registradas)</span>
+            </label>
+            <label class="chk-row">
+              <input type="checkbox" id="chkSimpleMaskUrban" checked />
+              <span>🏙️ Ocultar zonas urbanas y construcciones</span>
+            </label>
+            <label class="range-col">
+              <div class="row-between">
+                <span>🌿 Umbral Vegetación (NDVI)</span>
+                <strong id="lblSimpleNdvi" class="mono">0.68</strong>
+              </div>
+              <input type="range" id="rngSimpleNdvi" min="0.25" max="0.85" step="0.02" value="0.68" />
+            </label>
+            <div class="samples-upload-box">
+              <button type="button" id="btnUploadSamples" class="btn-small" style="width:100%;justify-content:center;">🧪 Cargar Muestras de Campo (.CSV)</button>
+              <input type="file" id="inpSamplesFile" accept=".csv,.txt" hidden />
+              <div class="row-between" style="margin-top:4px;">
+                <small id="samplesCountChip" class="muted-note">0 muestras cargadas (lat, lon, ley_gt)</small>
+                <button type="button" id="btnClearFieldSamples" class="btn-xs hidden">✕</button>
+              </div>
+            </div>
+            <div class="simple-acc-footer">
+              <button type="button" id="btnSimpleMethodInfo" class="btn-small">🔬 Ver Fuentes</button>
+              <button type="button" id="btnSimpleToTechnical" class="btn-small">🔧 Modo Técnico (9 módulos)</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+
+    <!-- Riel Vertical de Flujo Geocientífico (Modo Técnico) -->
     <nav class="step-rail" id="stepRail" aria-label="Módulos geocientíficos de GeoAuV2">
       <button class="step-btn active" data-step="1" title="1. Ubicación, Sensores y Mosaico Sin Nubes">
         <span class="step-num">1</span><span class="step-lbl" data-i18n="s1">Zona &amp; Sat</span>
@@ -484,7 +606,70 @@
 
     <!-- Visor Cartográfico Central Libre de Nubes -->
     <section class="map-stage">
-      <!-- Barra Flotante Superior de Mapa Base, Capa Aurífera y Herramientas -->
+      <!-- Barra Flotante Única Minimalista (Modo Simple Estilo GeoAu) -->
+      <div class="clean-map-bar simple-ui" id="cleanMapBar">
+        <div class="cmb-group">
+          <button type="button" id="btnToggleSimpleSidebar" class="cmb-btn" title="Mostrar u ocultar panel izquierdo de búsqueda">☰ Panel</button>
+          <select id="selSimpleBaseMap" class="cmb-select" aria-label="Fondo satelital" title="Mapa satelital de fondo">
+            <option value="google_sat">🛰️ Satélite HD</option>
+            <option value="google_hybrid">🛣️ Híbrido</option>
+            <option value="s2_cloudless">🇪🇺 S2 Sin Nubes</option>
+            <option value="topo">⛰️ Relieve</option>
+            <option value="dark_geo">🌑 Oscuro</option>
+          </select>
+        </div>
+
+        <div class="cmb-group">
+          <button type="button" id="btnSimpleMeasure" class="cmb-btn" title="Medir distancia exacta entre dos puntos">📏 Medir</button>
+          <button type="button" id="btnSimpleDrawPoly" class="cmb-btn" title="Dibujar perímetro de mi lote/finca en el mapa">✏️ Lote</button>
+          <button type="button" id="btnSimplePeek" class="cmb-btn" title="Mantenga presionado para ver el terreno real sin colores">👁️ Terreno</button>
+          <button type="button" id="btnSimpleLabels" class="cmb-btn active" title="Mostrar u ocultar nombres geográficos">🏷️ Nombres</button>
+        </div>
+
+        <div class="cmb-group" style="position:relative;">
+          <button type="button" id="btnSimpleLayers" class="cmb-btn" title="Capas de oro, corredores bajo dosel y restricciones RUNAP/ANM">✨ Capas ▾</button>
+          <button type="button" id="btnSimpleResult" class="cmb-btn active" title="Mostrar u ocultar panel derecho de resultados">📊 Resultado</button>
+          <button type="button" id="btnSimpleUsers" class="cmb-btn" title="Administrar usuarios de acceso">👥</button>
+          <button type="button" id="btnSimpleTheme" class="cmb-btn" title="Cambiar tema Oscuro / Claro">☀</button>
+          <button type="button" id="btnSimpleLogout" class="cmb-btn" title="Cerrar sesión">🚪</button>
+
+          <!-- Popover Limpio de Capas -->
+          <div id="simpleLayersPopover" class="simple-layers-popover hidden" role="dialog" aria-label="Capas del mapa">
+            <div class="slp-section">
+              <div class="slp-title">Visualización de Oro</div>
+              <button type="button" class="slp-opt active" data-layer="gold_hotspots">🔥 Escala 5 Colores (Núcleos de Oro)</button>
+              <button type="button" class="slp-opt" data-layer="prospectivity_thermal">🌈 Mapa de Calor Continuo</button>
+              <button type="button" class="slp-opt" data-layer="alluvial_placer">🌊 Oro en Ríos / Aluvial</button>
+              <button type="button" class="slp-opt" data-layer="subcanopy_corridors">🌲 Corredores Estructurales bajo Bosque</button>
+              <button type="button" class="slp-opt" data-layer="none">🛰️ Solo Imagen Satelital</button>
+            </div>
+            <div class="slp-section">
+              <label class="range-col">
+                <div class="row-between"><span>Opacidad de capa</span><strong id="lblSimpleOpacity" class="mono">84%</strong></div>
+                <input type="range" id="rngSimpleOpacity" min="0" max="100" value="84" />
+              </label>
+            </div>
+            <div class="slp-section">
+              <div class="slp-title">Referencias y Restricciones</div>
+              <label class="chk-row"><input type="checkbox" id="chkSimpleTargets" checked /> 🎯 Puntos de Oro Prioritarios</label>
+              <label class="chk-row"><input type="checkbox" id="chkSimpleFallas" checked /> ⚡ Fallas Geológicas SGC</label>
+              <label class="chk-row"><input type="checkbox" id="chkSimpleRunap" checked /> ⛔ Áreas Protegidas RUNAP / Étnicas</label>
+              <label class="chk-row"><input type="checkbox" id="chkSimpleAnm" checked /> 📜 Títulos Mineros ANM</label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Banner Guía Durante Dibujo de Polígono -->
+      <div id="polyDrawBanner" class="poly-draw-banner simple-ui hidden" role="status">
+        <span>✏️ Haga clic para marcar vértices de su lote (<strong id="polyVertCount">0</strong> puntos)</span>
+        <div class="btn-row" style="margin:0;">
+          <button type="button" id="btnPolyFinish" class="btn-xs">✅ Finalizar y Evaluar</button>
+          <button type="button" id="btnPolyCancel" class="btn-xs">✕ Cancelar</button>
+        </div>
+      </div>
+
+      <!-- Barra Flotante Superior de Mapa Base, Capa Aurífera y Herramientas (Modo Técnico) -->
       <div class="map-toolbar">
         <label class="toolbar-item" title="Mapa satelital de fondo libre de nubes">
           <span>Fondo:</span>
@@ -513,6 +698,7 @@
               <option value="ml_clusters">🧠 Dominios de Alteración IA</option>
               <option value="cosine_similarity">🎯 Similitud con Minas Ancla</option>
               <option value="lineaments">📐 Lineamientos Estructurales DEM</option>
+              <option value="subcanopy_corridors">🌲 Corredores Estructurales bajo Bosque</option>
             </optgroup>
             <optgroup label="Compuestos Satelitales e Índices">
               <option value="rgb_mineralogico">💎 Ternario Mineralógico (Al-OH/Ser/Fe)</option>
@@ -606,7 +792,14 @@
         </div>
       </div>
 
-      <!-- HUD Inferior Derecho: Diagnóstico Instantáneo bajo el Cursor -->
+      <!-- Inspector Compacto Horizontal (Modo Simple) -->
+      <div id="simpleHoverBar" class="simple-hover-bar simple-ui">
+        <span id="simpleHoverBadge" class="verdict-pill neutral">Mueva el cursor sobre la zona</span>
+        <span id="simpleHoverMsg" class="shb-msg">Pase el puntero dentro del área estudiada para medir presencia de oro y elevación exacta.</span>
+        <span id="simpleHoverCoords" class="mono shb-meta">--</span>
+      </div>
+
+      <!-- HUD Inferior Derecho: Diagnóstico Instantáneo bajo el Cursor (Modo Técnico) -->
       <div class="spectral-hud" id="spectralHud">
         <div class="hud-head">
           <div>
@@ -644,58 +837,19 @@
       </div>
     </section>
 
-    <!-- Drawer Derecho: Panel Principal Simple (4 Pasos Claros) + Gráficos Técnicos Opcionales -->
+    <!-- Drawer Derecho: Resultados Claros de Oro -->
     <aside class="exec-drawer" id="execDrawer">
       <div class="drawer-header">
         <div>
           <h2>Estudio de Depósitos de Oro</h2>
           <small id="execZoneSubtitle" class="muted-note">Cuadrante activo</small>
         </div>
-        <button id="btnCloseExecDrawer" class="btn-icon expert-only" title="Ocultar panel de resumen">✕</button>
+        <button id="btnCloseExecDrawer" class="btn-icon" title="Ocultar panel de resultados">✕</button>
       </div>
 
-      <!-- BLOQUE 1 (MODO SIMPLE): Elegir Zona a Estudiar -->
-      <div class="card-block simple-zone-card simple-only" id="simpleZoneSelectorCard">
-        <div class="row-between">
-          <h3>📍 1. Elegir Zona a Estudiar</h3>
-          <span class="pill">1 Clic</span>
-        </div>
-        <p class="muted-note" style="margin:0 0 6px;">Haga clic en cualquier punto del mapa, busque arriba o seleccione una zona:</p>
-        <div class="quick-chips" id="simpleZoneChips">
-          <button type="button" class="chip-btn" data-preset="segovia">⛏️ Segovia</button>
-          <button type="button" class="chip-btn" data-preset="buritica">⛰️ Buriticá</button>
-          <button type="button" class="chip-btn" data-preset="san_lucas">💎 San Lucas</button>
-          <button type="button" class="chip-btn" data-preset="bajo_cauca">🌊 Río Nechí</button>
-          <button type="button" class="chip-btn" data-preset="choco_quito">🛶 Chocó</button>
-          <button type="button" class="chip-btn" data-preset="marmato">🔥 Marmato</button>
-          <button type="button" class="chip-btn" data-preset="bogota_control">🧪 Zona Sin Oro</button>
-        </div>
-        <div class="form-grid-2" style="margin-top:4px;">
-          <label>Tamaño de Zona
-            <select id="selSimpleRoiKm">
-              <option value="2">2 × 2 km (Detalle)</option>
-              <option value="4" selected>4 × 4 km (Estándar)</option>
-              <option value="8">8 × 8 km (Regional)</option>
-            </select>
-          </label>
-          <label>Tipo de Oro a Buscar
-            <select id="selSimpleGoldType">
-              <option value="orogenico_vetas">⛏️ Oro en Montaña / Vetas</option>
-              <option value="aluvial_placer">🌊 Oro en Ríos / Aluvial</option>
-              <option value="epitermal_bs">🌋 Oro Epitermal (Baja Sulfuración)</option>
-              <option value="epitermal_as">🔥 Oro Epitermal (Alta Sulfuración)</option>
-              <option value="porfido_au_cu">⛰️ Pórfido Aurífero Au-Cu</option>
-            </select>
-          </label>
-        </div>
-        <button type="button" id="btnSimpleRun" class="btn-primary simple-run-btn">
-          <span>🔍 Analizar Depósitos de Oro Aquí</span>
-        </button>
-      </div>
-
-      <!-- BLOQUE 2: Veredicto Directo ¿Hay Depósitos de Oro? -->
+      <!-- BLOQUE 1: Veredicto Directo ¿Hay Depósitos de Oro? -->
       <div class="card-block verdict-master-card" id="verdictMasterCard">
-        <h3 class="simple-block-title">🏆 2. ¿Hay Depósitos de Oro?</h3>
+        <h3 class="simple-block-title">🏆 1. ¿Hay Depósitos de Oro?</h3>
         <div id="simpleVerdictBox" class="simple-verdict-box">
           <div id="verdictHeadline" class="verdict-banner">Analizando evidencia satelital de oro...</div>
           <div class="verdict-meter-wrap">
@@ -708,6 +862,8 @@
             </div>
           </div>
           <p id="verdictPlainText" class="verdict-plain-text">Evaluando reflectancia del suelo y roca expuesta en el área indicada...</p>
+          <div id="verdictLithoPill" class="verdict-subpill hidden"></div>
+          <div id="verdictEnvAlert" class="verdict-env-alert hidden"></div>
         </div>
 
         <div class="hero-score-card" id="heroScoreCard">
@@ -723,12 +879,12 @@
         </div>
       </div>
 
-      <!-- BLOQUE 3: Escala de Colores Cuantitativa ¿En Qué Medida Hay Oro? -->
+      <!-- BLOQUE 2: Escala de Colores Cuantitativa ¿En Qué Medida Hay Oro? -->
       <div class="card-block color-scale-card" id="colorScaleBreakdownCard">
         <div class="row-between">
-          <h3>🎨 3. ¿En Qué Medida Hay Oro? (Escala de Colores)</h3>
+          <h3>🎨 2. ¿En Qué Medida Hay Oro?</h3>
         </div>
-        <p class="muted-note" style="margin:0 0 8px;">Área detectada según la escala de colores del mapa sobre la zona estudiada:</p>
+        <p class="muted-note" style="margin:0 0 8px;">Área detectada según la escala de colores sobre la zona estudiada:</p>
         <div id="colorScaleRowsWrap" class="color-scale-rows"></div>
       </div>
 
@@ -762,10 +918,10 @@
         <canvas id="profileCanvas" width="320" height="145" aria-label="Perfil transversal topográfico y aurífero"></canvas>
       </div>
 
-      <!-- BLOQUE 4: Puntos Exactos de Oro en el Mapa -->
+      <!-- BLOQUE 3: Puntos Exactos de Oro en el Mapa -->
       <div class="card-block">
         <div class="row-between">
-          <h3>🎯 4. Puntos Exactos de Oro en el Mapa</h3>
+          <h3>🎯 3. Puntos Exactos de Oro en el Mapa</h3>
           <div class="btn-row" style="margin:0;">
             <button type="button" id="btnQuickGpx" class="btn-xs" title="Descargar puntos GPX para GPS de campo">📍 .GPX</button>
             <button type="button" id="btnQuickKml" class="btn-xs" title="Descargar KML para Google Earth">🌍 .KML</button>
@@ -785,6 +941,10 @@
 
   <!-- Barra de Navegación Inferior Nativa para Móvil / Tablet -->
   <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="Navegación principal móvil">
+    <button type="button" class="mnav-btn simple-ui" data-mview="left">
+      <span class="mnav-ico">🔍</span>
+      <span>Zona</span>
+    </button>
     <button type="button" class="mnav-btn active" data-mview="map">
       <span class="mnav-ico">🗺️</span>
       <span>Mapa</span>
@@ -795,9 +955,9 @@
     </button>
     <button type="button" class="mnav-btn" data-mview="right">
       <span class="mnav-ico">📊</span>
-      <span>¿Hay Oro?</span>
+      <span>Resultado</span>
     </button>
-    <button type="button" class="mnav-btn" data-mview="method">
+    <button type="button" class="mnav-btn expert-only" data-mview="method">
       <span class="mnav-ico">🔬</span>
       <span>Fuentes</span>
     </button>

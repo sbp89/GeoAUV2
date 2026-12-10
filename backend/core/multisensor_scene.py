@@ -106,7 +106,7 @@ def _search_stac_sentinel2_cascade(
             "collections": ["sentinel-2-l2a"],
             "bbox": bbox,
             "datetime": f"{eff_start}T00:00:00Z/{end_date}T23:59:59Z",
-            "limit": 5,
+            "limit": 8,
             "query": {"eo:cloud_cover": {"lte": thr}},
             "sortby": [{"field": "properties.eo:cloud_cover", "direction": "asc"}],
         }

@@ -28,6 +28,11 @@ const state = {
   activeMethodTab: "sources",
   mobileView: "map",
   simpleMode: true,
+  areaMode: "square",
+  isDrawingPoly: false,
+  polyDrawPts: [],
+  customPolygonGeoJson: null,
+  fieldSamples: [],
   authToken: null,
   currentUser: null,
   appInitialized: false,
@@ -138,6 +143,11 @@ const LEGEND_CONFIGS = {
     gradient: "linear-gradient(90deg, #8b5a2b 0%, #ccb86b 35%, #6bbf47 70%, #146624 100%)",
     ticks: ["Suelo/Roca", "Rastrojo", "Bosque", "Dosel Denso"],
   },
+  subcanopy_corridors: {
+    title: "🌲 Corredores Estructurales bajo Bosque",
+    gradient: "linear-gradient(90deg, rgba(6,182,212,0.12) 0%, #06b6d4 55%, #38bdf8 100%)",
+    ticks: ["Bosque Sano", "Fractura SGC", "Corredor bajo Dosel"],
+  },
 };
 
 let map;
@@ -152,6 +162,10 @@ let targetsLayerGroup;
 let fallasLayerGroup;
 let depositosLayerGroup;
 let anmLayerGroup;
+let runapLayerGroup;
+let customPolyLayer = null;
+let polyDrawLayerGroup;
+let fieldSamplesLayerGroup;
 let samplesLayerGroup;
 let magLayerGroup;
 let measureLayerGroup;
@@ -266,6 +280,9 @@ function initMap() {
   fallasLayerGroup = L.layerGroup().addTo(map);
   depositosLayerGroup = L.layerGroup().addTo(map);
   anmLayerGroup = L.layerGroup().addTo(map);
+  runapLayerGroup = L.layerGroup().addTo(map);
+  polyDrawLayerGroup = L.layerGroup().addTo(map);
+  fieldSamplesLayerGroup = L.layerGroup().addTo(map);
   samplesLayerGroup = L.layerGroup().addTo(map);
   magLayerGroup = L.layerGroup().addTo(map);
   measureLayerGroup = L.layerGroup().addTo(map);
@@ -330,7 +347,19 @@ function bindUIEvents() {
     }, 200);
   };
   document.getElementById("btnToggleExecDrawer").addEventListener("click", toggleRightDrawer);
-  document.getElementById("btnCloseExecDrawer").addEventListener("click", toggleRightDrawer);
+  document.getElementById("btnCloseExecDrawer").addEventListener("click", () => {
+    if (state.simpleMode) {
+      if (window.innerWidth <= 960) {
+        switchMobileView("map");
+      } else {
+        document.getElementById("execDrawer")?.classList.add("collapsed");
+        document.getElementById("btnSimpleResult")?.classList.remove("active");
+        setTimeout(() => map.invalidateSize(), 180);
+      }
+      return;
+    }
+    toggleRightDrawer();
+  });
 
   // Riel de 9 Pasos
   document.querySelectorAll(".step-btn").forEach((btn) => {
@@ -406,6 +435,7 @@ function bindUIEvents() {
       btn.classList.add("peeking");
       btn.textContent = "👁️ Viendo Terreno...";
     }
+    document.getElementById("btnSimplePeek")?.classList.add("active");
     if (rasterOverlay) rasterOverlay.setOpacity(0.03);
   };
   const stopPeekBase = () => {
@@ -416,6 +446,7 @@ function bindUIEvents() {
       btn.classList.remove("peeking");
       btn.textContent = "👁️ Ver Terreno Real";
     }
+    document.getElementById("btnSimplePeek")?.classList.remove("active");
     if (rasterOverlay) {
       rasterOverlay.setOpacity(Number(document.getElementById("rngOpacity").value) / 100);
     }
@@ -441,6 +472,7 @@ function bindUIEvents() {
     const btn = document.getElementById("btnToggleLabels");
     btn.textContent = state.labelsVisible ? "🏷️ Nombres: ON" : "🏷️ Nombres: OFF";
     btn.classList.toggle("btn-primary-outline", state.labelsVisible);
+    document.getElementById("btnSimpleLabels")?.classList.toggle("active", state.labelsVisible);
     if (state.labelsVisible) {
       if (activeBaseKey !== "google_hybrid") cartoLabelsLayer.addTo(map);
       townLabelsGroup.addTo(map);
@@ -567,6 +599,8 @@ function bindUIEvents() {
       ["methodologyModal", "guideModal", "cloudModal", "usersModal"].forEach((mid) => {
         document.getElementById(mid)?.classList.add("hidden");
       });
+      document.getElementById("simpleLayersPopover")?.classList.add("hidden");
+      if (state.isDrawingPoly) cancelPolygonDrawMode();
       if (state.measureMode) clearDistanceMeasurement();
       return;
     }
@@ -589,7 +623,10 @@ function bindUIEvents() {
     const html = document.documentElement;
     const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
     html.setAttribute("data-theme", next);
-    document.getElementById("btnTheme").textContent = next === "dark" ? "☀" : "🌙";
+    const ico = next === "dark" ? "☀" : "🌙";
+    document.getElementById("btnTheme").textContent = ico;
+    const sThemeBtn = document.getElementById("btnSimpleTheme");
+    if (sThemeBtn) sThemeBtn.textContent = ico;
     if (state.magResult) drawMagnetometry3D();
     if (state.analysis) {
       renderSelectedIndexStats();
@@ -774,6 +811,380 @@ function bindUIEvents() {
     });
   });
   document.getElementById("btnCloseLeftMobile")?.addEventListener("click", () => switchMobileView("map"));
+
+  bindCleanSimpleUIEvents(startPeekBase, stopPeekBase);
+}
+
+function setSimpleAreaMode(mode) {
+  state.areaMode = mode === "polygon" ? "polygon" : "square";
+  const isPoly = state.areaMode === "polygon";
+  document.getElementById("btnAreaSquare")?.classList.toggle("active", !isPoly);
+  document.getElementById("btnAreaPolygon")?.classList.toggle("active", isPoly);
+  document.getElementById("areaSquareControls")?.classList.toggle("hidden", isPoly);
+  document.getElementById("areaPolygonControls")?.classList.toggle("hidden", !isPoly);
+  if (!isPoly) {
+    cancelPolygonDrawMode();
+    clearCustomPolygon();
+  }
+}
+
+function computePolygonAreaHa(latLngs) {
+  if (!latLngs || latLngs.length < 3) return 0;
+  let meanLat = 0;
+  latLngs.forEach((p) => { meanLat += p[0]; });
+  meanLat /= latLngs.length;
+  const kx = 111320 * Math.cos((meanLat * Math.PI) / 180);
+  const ky = 110574;
+  let areaM2 = 0;
+  for (let i = 0; i < latLngs.length; i++) {
+    const j = (i + 1) % latLngs.length;
+    const xi = latLngs[i][1] * kx;
+    const yi = latLngs[i][0] * ky;
+    const xj = latLngs[j][1] * kx;
+    const yj = latLngs[j][0] * ky;
+    areaM2 += xi * yj - xj * yi;
+  }
+  return Math.max(0.05, Math.abs(areaM2) * 0.5 / 10000);
+}
+
+function applyCustomPolygon(geojsonFeature, label = "Lote Personalizado") {
+  state.customPolygonGeoJson = geojsonFeature;
+  if (customPolyLayer) {
+    map.removeLayer(customPolyLayer);
+    customPolyLayer = null;
+  }
+  customPolyLayer = L.geoJSON(geojsonFeature, {
+    style: { color: "#10b981", weight: 2.5, fillColor: "#10b981", fillOpacity: 0.12, dashArray: "5,4" },
+  }).addTo(map);
+  const b = customPolyLayer.getBounds();
+  if (b.isValid()) {
+    map.fitBounds(b, { padding: [36, 36] });
+    const ctr = b.getCenter();
+    document.getElementById("inpLat").value = ctr.lat.toFixed(5);
+    document.getElementById("inpLon").value = ctr.lng.toFixed(5);
+    updateDmsTelemetry();
+  }
+  const ring = (geojsonFeature.geometry?.coordinates?.[0] || geojsonFeature.coordinates?.[0] || [])
+    .map((pt) => [pt[1], pt[0]]);
+  const estHa = computePolygonAreaHa(ring);
+  const chip = document.getElementById("polyStatusChip");
+  if (chip) {
+    chip.textContent = `✅ ${label} (~${estHa.toFixed(1)} ha)`;
+    chip.classList.add("ready");
+  }
+  document.getElementById("btnClearPoly")?.classList.remove("hidden");
+  setSimpleAreaMode("polygon");
+}
+
+function clearCustomPolygon() {
+  state.customPolygonGeoJson = null;
+  if (customPolyLayer) {
+    map.removeLayer(customPolyLayer);
+    customPolyLayer = null;
+  }
+  const chip = document.getElementById("polyStatusChip");
+  if (chip) {
+    chip.textContent = "Sin lote dibujado aún";
+    chip.classList.remove("ready");
+  }
+  document.getElementById("btnClearPoly")?.classList.add("hidden");
+}
+
+function startPolygonDrawMode() {
+  if (state.measureMode) clearDistanceMeasurement();
+  state.sampleCaptureMode = false;
+  state.isDrawingPoly = true;
+  state.polyDrawPts = [];
+  polyDrawLayerGroup.clearLayers();
+  setSimpleAreaMode("polygon");
+  document.getElementById("polyVertCount").textContent = "0";
+  document.getElementById("polyDrawBanner")?.classList.remove("hidden");
+  document.getElementById("btnSimpleDrawPoly")?.classList.add("active");
+  document.getElementById("map")?.classList.add("measuring-cursor");
+  showToast("Haga clic en el mapa para trazar los vértices de su lote (mínimo 3 puntos).");
+}
+
+function cancelPolygonDrawMode() {
+  state.isDrawingPoly = false;
+  state.polyDrawPts = [];
+  polyDrawLayerGroup.clearLayers();
+  document.getElementById("polyDrawBanner")?.classList.add("hidden");
+  document.getElementById("btnSimpleDrawPoly")?.classList.remove("active");
+  if (!state.measureMode) {
+    document.getElementById("map")?.classList.remove("measuring-cursor");
+  }
+}
+
+function finishPolygonDrawMode() {
+  if (state.polyDrawPts.length < 3) {
+    showToast("Marque al menos 3 puntos en el mapa para cerrar su lote.");
+    return;
+  }
+  const coords = state.polyDrawPts.map((p) => [Number(p[1].toFixed(6)), Number(p[0].toFixed(6))]);
+  coords.push(coords[0]);
+  const feature = {
+    type: "Feature",
+    properties: { name: "Mi Lote Dibujado" },
+    geometry: { type: "Polygon", coordinates: [coords] },
+  };
+  cancelPolygonDrawMode();
+  applyCustomPolygon(feature, "Lote Dibujado");
+  runPipeline("Mi Lote / Finca");
+}
+
+function parseKmlPolygonText(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText, "text/xml");
+  const coordNodes = doc.querySelectorAll("Polygon coordinates, coordinates");
+  for (const node of coordNodes) {
+    const raw = (node.textContent || "").trim();
+    const pts = raw
+      .split(/\s+/)
+      .map((t) => t.split(",").map(Number))
+      .filter((a) => a.length >= 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]))
+      .map((a) => [a[0], a[1]]);
+    if (pts.length >= 3) {
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      if (first[0] !== last[0] || first[1] !== last[1]) pts.push([...first]);
+      return { type: "Feature", properties: { name: "Lote KML" }, geometry: { type: "Polygon", coordinates: [pts] } };
+    }
+  }
+  return null;
+}
+
+function bindCleanSimpleUIEvents(startPeekBase, stopPeekBase) {
+  // Sidebar Colapsable
+  document.getElementById("btnToggleSimpleSidebar")?.addEventListener("click", () => {
+    document.getElementById("simpleSidebar")?.classList.toggle("collapsed");
+    setTimeout(() => map.invalidateSize(), 180);
+  });
+  document.getElementById("btnCloseSimpleSidebar")?.addEventListener("click", () => {
+    if (window.innerWidth <= 960) {
+      switchMobileView("map");
+    } else {
+      document.getElementById("simpleSidebar")?.classList.add("collapsed");
+      setTimeout(() => map.invalidateSize(), 180);
+    }
+  });
+
+  // GPS y Selector Cuadrante vs Mi Lote
+  document.getElementById("btnSimpleGps")?.addEventListener("click", () => {
+    document.getElementById("btnMyGps")?.click();
+  });
+  document.getElementById("btnAreaSquare")?.addEventListener("click", () => setSimpleAreaMode("square"));
+  document.getElementById("btnAreaPolygon")?.addEventListener("click", () => setSimpleAreaMode("polygon"));
+
+  document.getElementById("btnDrawPolygon")?.addEventListener("click", startPolygonDrawMode);
+  document.getElementById("btnSimpleDrawPoly")?.addEventListener("click", () => {
+    if (state.isDrawingPoly) cancelPolygonDrawMode();
+    else startPolygonDrawMode();
+  });
+  document.getElementById("btnPolyFinish")?.addEventListener("click", finishPolygonDrawMode);
+  document.getElementById("btnPolyCancel")?.addEventListener("click", cancelPolygonDrawMode);
+  document.getElementById("btnClearPoly")?.addEventListener("click", clearCustomPolygon);
+
+  // Subida .KML / .GeoJSON
+  document.getElementById("btnUploadPoly")?.addEventListener("click", () => {
+    document.getElementById("inpPolyFile")?.click();
+  });
+  document.getElementById("inpPolyFile")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      let feat = null;
+      if (file.name.toLowerCase().endsWith(".kml") || txt.trim().startsWith("<")) {
+        feat = parseKmlPolygonText(txt);
+      } else {
+        const js = JSON.parse(txt);
+        if (js.type === "FeatureCollection") feat = js.features?.find((f) => /Polygon/i.test(f.geometry?.type || ""));
+        else if (js.type === "Feature") feat = js;
+        else if (/Polygon/i.test(js.type || "")) feat = { type: "Feature", properties: {}, geometry: js };
+      }
+      if (!feat) throw new Error("No se encontró un polígono válido en el archivo.");
+      applyCustomPolygon(feat, file.name.slice(0, 22));
+      runPipeline(`Lote: ${file.name.replace(/\.[^.]+$/, "")}`);
+    } catch (err) {
+      showToast("Error leyendo polígono: " + err.message);
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  // Opciones Avanzadas en Acordeón (Urbano, NDVI, Muestras CSV)
+  const urbanSimple = document.getElementById("chkSimpleMaskUrban");
+  const urbanTech = document.getElementById("chkMaskUrban");
+  if (urbanSimple && urbanTech) {
+    urbanSimple.addEventListener("change", () => { urbanTech.checked = urbanSimple.checked; });
+    urbanTech.addEventListener("change", () => { urbanSimple.checked = urbanTech.checked; });
+  }
+
+  const ndviSimple = document.getElementById("rngSimpleNdvi");
+  const ndviTech = document.getElementById("inpNdviThr");
+  const ndviLbl = document.getElementById("lblSimpleNdvi");
+  if (ndviSimple && ndviTech) {
+    ndviSimple.addEventListener("input", () => {
+      ndviTech.value = ndviSimple.value;
+      if (ndviLbl) ndviLbl.textContent = Number(ndviSimple.value).toFixed(2);
+    });
+    ndviTech.addEventListener("input", () => {
+      ndviSimple.value = ndviTech.value;
+      if (ndviLbl) ndviLbl.textContent = Number(ndviTech.value).toFixed(2);
+    });
+  }
+
+  document.getElementById("btnUploadSamples")?.addEventListener("click", () => {
+    document.getElementById("inpSamplesFile")?.click();
+  });
+  document.getElementById("inpSamplesFile")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const lines = (await file.text()).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const parsed = [];
+      fieldSamplesLayerGroup.clearLayers();
+      lines.forEach((ln, idx) => {
+        const parts = ln.split(/[,;\t]+/).map((p) => p.trim());
+        if (parts.length < 2) return;
+        const lat = Number(parts[0]);
+        const lon = Number(parts[1]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
+        const gradeVal = parts[2] !== undefined && parts[2] !== "" ? Number(parts[2]) : null;
+        const gradeGt = Number.isFinite(gradeVal) ? gradeVal : null;
+        const label = parts[3] || `M-${parsed.length + 1}`;
+        const stype = gradeGt !== null && gradeGt <= 0 ? "esteril" : "positivo";
+        parsed.push({ lat, lon, grade_gt: gradeGt, label, sample_type: stype });
+        L.circleMarker([lat, lon], {
+          radius: 5,
+          color: "#ffffff",
+          weight: 1.5,
+          fillColor: stype === "esteril" ? "#64748b" : "#fde047",
+          fillOpacity: 0.95,
+        }).bindPopup(`🧪 ${label}${gradeGt !== null ? ` · ${gradeGt} g/t Au` : ""}`).addTo(fieldSamplesLayerGroup);
+      });
+      state.fieldSamples = parsed;
+      document.getElementById("samplesCountChip").textContent = `${parsed.length} muestra(s) cargadas`;
+      document.getElementById("btnClearFieldSamples")?.classList.toggle("hidden", parsed.length === 0);
+      showToast(`Se cargaron ${parsed.length} muestras de campo para calibrar el estudio.`);
+    } catch (err) {
+      showToast("Error leyendo CSV de muestras: " + err.message);
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  document.getElementById("btnClearFieldSamples")?.addEventListener("click", () => {
+    state.fieldSamples = [];
+    fieldSamplesLayerGroup.clearLayers();
+    document.getElementById("samplesCountChip").textContent = "0 muestras cargadas (lat, lon, ley_gt)";
+    document.getElementById("btnClearFieldSamples")?.classList.add("hidden");
+  });
+
+  document.getElementById("btnSimpleMethodInfo")?.addEventListener("click", () => openMethodologyModal("sources"));
+  document.getElementById("btnSimpleToTechnical")?.addEventListener("click", () => toggleSimpleExpertMode(false));
+
+  // Barra Flotante Única (#cleanMapBar)
+  const simpleBaseSel = document.getElementById("selSimpleBaseMap");
+  const techBaseSel = document.getElementById("selBaseMap");
+  if (simpleBaseSel && techBaseSel) {
+    simpleBaseSel.addEventListener("change", () => {
+      techBaseSel.value = simpleBaseSel.value;
+      switchBaseMap(simpleBaseSel.value);
+    });
+    techBaseSel.addEventListener("change", () => {
+      if (Array.from(simpleBaseSel.options).some((o) => o.value === techBaseSel.value)) {
+        simpleBaseSel.value = techBaseSel.value;
+      }
+    });
+  }
+
+  document.getElementById("btnSimpleMeasure")?.addEventListener("click", () => {
+    if (state.isDrawingPoly) cancelPolygonDrawMode();
+    if (state.measureMode) clearDistanceMeasurement();
+    else startDistanceMeasureMode();
+  });
+
+  const sPeek = document.getElementById("btnSimplePeek");
+  if (sPeek) {
+    sPeek.addEventListener("mousedown", startPeekBase);
+    sPeek.addEventListener("touchstart", startPeekBase, { passive: false });
+    ["mouseup", "mouseleave", "touchend", "touchcancel"].forEach((evt) => {
+      sPeek.addEventListener(evt, stopPeekBase);
+    });
+  }
+
+  document.getElementById("btnSimpleLabels")?.addEventListener("click", () => {
+    document.getElementById("btnToggleLabels")?.click();
+  });
+
+  // Popover de Capas Limpio
+  const btnLayers = document.getElementById("btnSimpleLayers");
+  const popLayers = document.getElementById("simpleLayersPopover");
+  btnLayers?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    popLayers?.classList.toggle("hidden");
+  });
+  document.addEventListener("click", (ev) => {
+    if (popLayers && !popLayers.classList.contains("hidden") && !popLayers.contains(ev.target) && ev.target !== btnLayers) {
+      popLayers.classList.add("hidden");
+    }
+  });
+
+  document.querySelectorAll("#simpleLayersPopover .slp-opt").forEach((optBtn) => {
+    optBtn.addEventListener("click", () => {
+      const lyr = optBtn.dataset.layer;
+      const sel = document.getElementById("selRasterLayer");
+      if (sel) sel.value = lyr;
+      document.querySelectorAll("#simpleLayersPopover .slp-opt").forEach((b) => b.classList.toggle("active", b === optBtn));
+      syncQuickLayerPills(lyr);
+      updateActiveRasterOverlay();
+      updateLegendForLayer(lyr);
+    });
+  });
+
+  const opSimple = document.getElementById("rngSimpleOpacity");
+  const opTech = document.getElementById("rngOpacity");
+  const opLbl = document.getElementById("lblSimpleOpacity");
+  if (opSimple && opTech) {
+    opSimple.addEventListener("input", () => {
+      opTech.value = opSimple.value;
+      if (opLbl) opLbl.textContent = `${opSimple.value}%`;
+      if (rasterOverlay && !state.isPeekingBase) rasterOverlay.setOpacity(Number(opSimple.value) / 100);
+    });
+  }
+
+  [
+    ["chkSimpleTargets", "chkVecTargets"],
+    ["chkSimpleFallas", "chkVecFallas"],
+    ["chkSimpleAnm", "chkVecAnm"],
+  ].forEach(([sid, tid]) => {
+    const sEl = document.getElementById(sid);
+    const tEl = document.getElementById(tid);
+    if (sEl && tEl) {
+      sEl.addEventListener("change", () => {
+        tEl.checked = sEl.checked;
+        tEl.dispatchEvent(new Event("change"));
+      });
+    }
+  });
+  document.getElementById("chkSimpleRunap")?.addEventListener("change", (e) => {
+    toggleGroup(runapLayerGroup, e.target.checked);
+  });
+
+  document.getElementById("btnSimpleResult")?.addEventListener("click", () => {
+    if (window.innerWidth <= 960) {
+      switchMobileView("right");
+      return;
+    }
+    const dr = document.getElementById("execDrawer");
+    const isNowCollapsed = dr?.classList.toggle("collapsed");
+    document.getElementById("btnSimpleResult")?.classList.toggle("active", !isNowCollapsed);
+    setTimeout(() => map.invalidateSize(), 180);
+  });
+
+  document.getElementById("btnSimpleUsers")?.addEventListener("click", () => document.getElementById("btnOpenUsersModal")?.click());
+  document.getElementById("btnSimpleTheme")?.addEventListener("click", () => document.getElementById("btnTheme")?.click());
+  document.getElementById("btnSimpleLogout")?.addEventListener("click", () => document.getElementById("btnLogout")?.click());
 }
 
 function switchMobileView(view) {
@@ -863,9 +1274,10 @@ function toggleSimpleExpertMode(forceSimple = null) {
 /* ============================================================================
    3. Buscador Inteligente de Lugares y Conversor Decimal <-> GMS (DMS)
    ============================================================================ */
-function bindOmniboxSearch() {
-  const inp = document.getElementById("inpPlaceSearch");
-  const dd = document.getElementById("searchDropdown");
+function attachPlaceSearchInput(inpId, ddId) {
+  const inp = document.getElementById(inpId);
+  const dd = document.getElementById(ddId);
+  if (!inp || !dd) return;
 
   inp.addEventListener("input", () => {
     const q = inp.value.trim();
@@ -874,7 +1286,6 @@ function bindOmniboxSearch() {
       return;
     }
 
-    // 1. Verificar si pegó coordenadas directas
     const coord = tryParseCoordinatePair(q);
     if (coord) {
       dd.innerHTML = `<div class="search-item" data-lat="${coord.lat}" data-lon="${coord.lon}" data-name="Coordenada GPS">
@@ -882,19 +1293,17 @@ function bindOmniboxSearch() {
         <span class="pill">Analizar</span>
       </div>`;
       dd.classList.remove("hidden");
-      attachSearchItemClicks(dd);
+      attachSearchItemClicks(dd, inp);
       return;
     }
 
-    // 2. Coincidencias instantáneas en catálogo aurífero local
     const ql = q.toLowerCase();
     const localHits = MINING_PLACES_DB.filter(
       (p) => p.name.toLowerCase().includes(ql) || p.sub.toLowerCase().includes(ql)
     ).slice(0, 6);
 
-    renderSearchDropdown(localHits, []);
+    renderSearchDropdown(localHits, [], dd, inp);
 
-    // 3. Búsqueda geográfica global complementaria en OpenStreetMap Nominatim
     clearTimeout(state.nominatimTimer);
     state.nominatimTimer = setTimeout(async () => {
       try {
@@ -909,7 +1318,7 @@ function bindOmniboxSearch() {
           lon: Number(it.lon),
           model: null,
         }));
-        renderSearchDropdown(localHits, osmHits);
+        renderSearchDropdown(localHits, osmHits, dd, inp);
       } catch (_) {
         /* silencioso si sin red externa */
       }
@@ -924,14 +1333,19 @@ function bindOmniboxSearch() {
   });
 
   document.addEventListener("click", (e) => {
-    if (!document.getElementById("searchOmniWrap").contains(e.target)) {
+    if (!inp.contains(e.target) && !dd.contains(e.target)) {
       dd.classList.add("hidden");
     }
   });
 }
 
-function renderSearchDropdown(localHits, osmHits) {
-  const dd = document.getElementById("searchDropdown");
+function bindOmniboxSearch() {
+  attachPlaceSearchInput("inpPlaceSearch", "searchDropdown");
+  attachPlaceSearchInput("inpSimpleSearch", "simpleSearchDropdown");
+}
+
+function renderSearchDropdown(localHits, osmHits, ddEl = null, inpEl = null) {
+  const dd = ddEl || document.getElementById("searchDropdown");
   const combined = [...localHits];
   osmHits.forEach((o) => {
     if (!combined.some((c) => Math.abs(c.lat - o.lat) < 0.03 && Math.abs(c.lon - o.lon) < 0.03)) {
@@ -954,10 +1368,10 @@ function renderSearchDropdown(localHits, osmHits) {
     )
     .join("");
   dd.classList.remove("hidden");
-  attachSearchItemClicks(dd);
+  attachSearchItemClicks(dd, inpEl);
 }
 
-function attachSearchItemClicks(dd) {
+function attachSearchItemClicks(dd, inpEl = null) {
   dd.querySelectorAll(".search-item").forEach((el) => {
     el.addEventListener("click", () => {
       const lat = Number(el.dataset.lat);
@@ -965,7 +1379,9 @@ function attachSearchItemClicks(dd) {
       const nm = el.dataset.name;
       const mdl = el.dataset.model || null;
       dd.classList.add("hidden");
-      document.getElementById("inpPlaceSearch").value = nm;
+      if (inpEl) inpEl.value = nm;
+      const omni = document.getElementById("inpPlaceSearch");
+      if (omni) omni.value = nm;
       jumpToLocation(lat, lon, nm, mdl, true);
     });
   });
@@ -1151,6 +1567,9 @@ function buildAnalysisPayload(customProjectName = null) {
     sieve_min_pixels: Number(document.getElementById("inpSievePx").value),
     training_samples: state.userSamples,
     deposit_model: document.getElementById("inpDepositModel").value,
+    polygon_geojson: state.customPolygonGeoJson || null,
+    greenfield_mode: document.getElementById("chkGreenfield")?.checked ?? false,
+    field_samples: state.fieldSamples || [],
     strict_nan: document.getElementById("chkStrictNan").checked,
     strict_evidence_mask: document.getElementById("chkStrictEvidence")?.checked ?? true,
     target_threshold: Number(document.getElementById("inpTargetThr").value),
@@ -1234,8 +1653,14 @@ function renderAllAnalysisViews(data) {
   document.getElementById("kpiGain").textContent = `Ganancia ${val.spatial_gain}×`;
 
   // 2. Drawer Derecho: Resumen Ejecutivo Hero + Radar 4 Pilares + Corte A–B
-  document.getElementById("execZoneSubtitle").textContent =
-    `${data.metadata.roi_name} · ${data.metadata.roi_size_km}×${data.metadata.roi_size_km} km`;
+  const areaLabel = data.metadata.is_custom_polygon
+    ? `Lote (${data.metadata.roi_area_ha} ha)`
+    : `${data.metadata.roi_size_km}×${data.metadata.roi_size_km} km (${data.metadata.roi_area_ha || ""} ha)`;
+  document.getElementById("execZoneSubtitle").textContent = `${data.metadata.roi_name} · ${areaLabel}`;
+  const coordsHint = document.getElementById("simpleCoordsHint");
+  if (coordsHint) {
+    coordsHint.textContent = `Centro actual: ${Number(data.metadata.center_lat).toFixed(4)}, ${Number(data.metadata.center_lon).toFixed(4)} (clic en mapa para mover)`;
+  }
   const heroVal = document.getElementById("heroMpiVal");
   heroVal.textContent = Math.round(prosp.mpi);
   heroVal.style.color = prosp.classification_color;
@@ -1457,6 +1882,39 @@ function renderSimpleVerdictAndColorScale(data) {
     plainEl.textContent = gv.plain_explanation || prosp.classification_label || "";
   }
 
+  // Píldora Litología SGC y Alerta Ambiental RUNAP
+  const sgcM = data.sgc_metrics || {};
+  const lithoPill = document.getElementById("verdictLithoPill");
+  if (lithoPill) {
+    if (sgcM.dominant_lithology) {
+      const lc = (sgcM.lithology_class || "Moderada").toLowerCase();
+      const cls = lc.includes("favorable") && !lc.includes("desfavorable")
+        ? "favorable"
+        : ((lc.includes("desfavorable") || lc.includes("estéril")) ? "desfavorable" : "");
+      lithoPill.className = `verdict-subpill ${cls}`;
+      lithoPill.innerHTML = `🪨 <strong>Roca Caja (SGC):</strong> ${sgcM.dominant_lithology} · <em>${sgcM.lithology_class || "Moderada"}</em>`;
+      lithoPill.classList.remove("hidden");
+    } else {
+      lithoPill.classList.add("hidden");
+    }
+  }
+
+  const leg = data.legal_status || {};
+  const envEl = document.getElementById("verdictEnvAlert");
+  if (envEl) {
+    const nRunap = Number(leg.environmental_restrictions_count || 0);
+    const nEth = Number(leg.ethnic_restricted_count || 0);
+    if (nRunap > 0 || nEth > 0) {
+      envEl.className = "verdict-env-alert";
+      envEl.innerHTML = `⛔ <strong>Restricción Legal / Ambiental:</strong> ${leg.environmental_alert || "Traslape con área protegida RUNAP o zona restringida."}`;
+      envEl.classList.remove("hidden");
+    } else {
+      envEl.className = "verdict-env-alert clear";
+      envEl.innerHTML = `🟢 <strong>Estado Ambiental (RUNAP):</strong> Sin áreas protegidas nacionales superpuestas en esta zona.`;
+      envEl.classList.remove("hidden");
+    }
+  }
+
   const rowsWrap = document.getElementById("colorScaleRowsWrap");
   if (rowsWrap) {
     const tiers = prosp.color_scale_tiers || [];
@@ -1498,9 +1956,10 @@ function renderTargetCardsList(targets, containerId, maxCount) {
       const pkLat = t.peak_lat ?? t.lat;
       const pkLon = t.peak_lon ?? t.lon;
       const pct = Math.round(t.score_max * 100);
-      const isFree = t.is_free_area !== false;
-      const legClass = isFree ? "free" : "titled";
-      const legIcon = isFree ? "🟢" : "🔵";
+      const isEnvRestr = Boolean(t.is_env_restricted);
+      const isFree = !isEnvRestr && t.is_free_area !== false;
+      const legClass = isEnvRestr ? "restricted" : (isFree ? "free" : "titled");
+      const legIcon = isEnvRestr ? "⛔" : (isFree ? "🟢" : "🔵");
       const gmaps = `https://www.google.com/maps?q=${pkLat},${pkLon}`;
       const tierBadge = pct >= 80 ? "🔴 Muy Alta" : (pct >= 68 ? "🟠 Alta" : (pct >= 55 ? "🟡 Media" : "🟢 Baja"));
       return `<div class="target-card" style="border-left-color:${t.color}" onclick="zoomToTarget(${pkLat}, ${pkLon})">
@@ -1807,13 +2266,20 @@ function renderMapLayers(data) {
   const bounds = [[minLat, minLon], [maxLat, maxLon]];
 
   if (roiLayer) map.removeLayer(roiLayer);
-  roiLayer = L.rectangle(bounds, {
-    color: "#fde047",
-    weight: 2,
-    fillOpacity: 0.0,
-    dashArray: "7,5",
-    interactive: false,
-  }).addTo(map);
+  if (data.metadata.is_custom_polygon && data.metadata.roi_geojson) {
+    roiLayer = L.geoJSON(data.metadata.roi_geojson, {
+      style: { color: "#10b981", weight: 2.8, fillOpacity: 0.03, dashArray: "6,4" },
+      interactive: false,
+    }).addTo(map);
+  } else {
+    roiLayer = L.rectangle(bounds, {
+      color: "#fde047",
+      weight: 2,
+      fillOpacity: 0.0,
+      dashArray: "7,5",
+      interactive: false,
+    }).addTo(map);
+  }
 
   if (centerCrosshair) map.removeLayer(centerCrosshair);
   centerCrosshair = L.circleMarker([data.metadata.center_lat, data.metadata.center_lon], {
@@ -1928,6 +2394,34 @@ function renderMapLayers(data) {
       },
     }).addTo(anmLayerGroup);
   }
+
+  // 5. Áreas Protegidas RUNAP y Zonas Étnicas Restringidas
+  runapLayerGroup.clearLayers();
+  if (data.vector_layers?.areas_protegidas_runap?.features?.length) {
+    L.geoJSON(data.vector_layers.areas_protegidas_runap, {
+      style: { color: "#ef4444", weight: 2.0, fillColor: "#ef4444", fillOpacity: 0.16, dashArray: "5,4" },
+      onEachFeature: (f, l) => {
+        const pr = f.properties || {};
+        l.bindPopup(
+          `<div class="popup-card"><div class="popup-head" style="color:#f87171;">⛔ Área Protegida RUNAP</div>` +
+          `<div><strong>Nombre:</strong> ${pr.ap_nombre || pr.NOMBRE || "Área Protegida"}</div>` +
+          `<div><strong>Categoría:</strong> ${pr.ap_categoria || pr.CATEGORIA || "PNN / Reserva"}</div></div>`
+        );
+      },
+    }).addTo(runapLayerGroup);
+  }
+  if (data.vector_layers?.zonas_restringidas?.features?.length) {
+    L.geoJSON(data.vector_layers.zonas_restringidas, {
+      style: { color: "#f97316", weight: 1.8, fillColor: "#f97316", fillOpacity: 0.12, dashArray: "4,4" },
+      onEachFeature: (f, l) => {
+        const pr = f.properties || {};
+        l.bindPopup(
+          `<div class="popup-card"><div class="popup-head" style="color:#fb923c;">🚧 Zona Minera Restringida</div>` +
+          `<div>${pr.NOMBRE || pr.TIPO || "Resguardo o Zona Especial"}</div></div>`
+        );
+      },
+    }).addTo(runapLayerGroup);
+  }
 }
 
 function buildTargetPopupHtml(p) {
@@ -1935,8 +2429,9 @@ function buildTargetPopupHtml(p) {
   const pkLon = Number(p.peak_lon ?? p.lon);
   const dms = `${decimalToDms(pkLat, true)}<br>${decimalToDms(pkLon, false)}`;
   const pct = Math.round(Number(p.score_max) * 100);
-  const isFree = p.is_free_area !== false;
-  const legColor = isFree ? "#34d399" : "#60a5fa";
+  const isEnvRestr = Boolean(p.is_env_restricted);
+  const isFree = !isEnvRestr && p.is_free_area !== false;
+  const legColor = isEnvRestr ? "#f87171" : (isFree ? "#34d399" : "#60a5fa");
   const gmaps = `https://www.google.com/maps?q=${pkLat},${pkLon}`;
 
   return `<div class="popup-card">
@@ -2287,6 +2782,7 @@ function startDistanceMeasureMode() {
     btn.classList.add("btn-primary-outline");
     btn.textContent = "📏 Clic Punto A (Cancelar)";
   }
+  document.getElementById("btnSimpleMeasure")?.classList.add("active");
   document.getElementById("btnClearMeasure")?.classList.add("hidden");
 
   const card = document.getElementById("measureReadoutCard");
@@ -2315,6 +2811,7 @@ function clearDistanceMeasurement() {
     btn.classList.remove("btn-primary-outline");
     btn.textContent = "📏 Medir Distancia";
   }
+  document.getElementById("btnSimpleMeasure")?.classList.remove("active");
   document.getElementById("btnClearMeasure")?.classList.add("hidden");
   document.getElementById("measureReadoutCard")?.classList.add("hidden");
 }
@@ -2334,6 +2831,24 @@ function drawTransectLineOnMap(p1, p2, labelText) {
 
 function onMapClick(e) {
   const { lat, lng } = e.latlng;
+
+  if (state.isDrawingPoly) {
+    state.polyDrawPts.push([lat, lng]);
+    polyDrawLayerGroup.clearLayers();
+    state.polyDrawPts.forEach((pt, idx) => {
+      L.circleMarker(pt, { radius: 5, color: "#fde047", weight: 2, fillColor: "#10b981", fillOpacity: 1 })
+        .bindTooltip(`V${idx + 1}`, { direction: "top" })
+        .addTo(polyDrawLayerGroup);
+    });
+    if (state.polyDrawPts.length >= 2) {
+      L.polyline(state.polyDrawPts, { color: "#10b981", weight: 2.5, dashArray: "5,4" }).addTo(polyDrawLayerGroup);
+    }
+    if (state.polyDrawPts.length >= 3) {
+      L.polygon(state.polyDrawPts, { color: "#10b981", weight: 1.5, fillColor: "#10b981", fillOpacity: 0.14 }).addTo(polyDrawLayerGroup);
+    }
+    document.getElementById("polyVertCount").textContent = String(state.polyDrawPts.length);
+    return;
+  }
 
   if (state.measureMode) {
     state.measurePts.push([lat, lng]);
@@ -2394,6 +2909,7 @@ function onMapClick(e) {
         btn.classList.remove("btn-primary-outline");
         btn.textContent = "📏 Medir Distancia";
       }
+      document.getElementById("btnSimpleMeasure")?.classList.remove("active");
       document.getElementById("btnClearMeasure")?.classList.remove("hidden");
       showToast(`Distancia medida: ${distFull}`);
     }
@@ -2527,6 +3043,24 @@ function onMapMouseMove(e) {
     <span>FeOx: <b>${fVal >= 0 ? fVal.toFixed(2) : "Mask"}</b></span>
     <span>Aluvial: <b>${aVal > 0.05 ? Math.round(aVal * 100) + "%" : "0%"}</b></span>
   `;
+
+  // Barra Horizontal de 1 Línea (Modo Simple)
+  const shBadge = document.getElementById("simpleHoverBadge");
+  const shMsg = document.getElementById("simpleHoverMsg");
+  const shCoords = document.getElementById("simpleHoverCoords");
+  if (shBadge && shMsg && shCoords) {
+    shBadge.className = vBadge.className;
+    shBadge.textContent = vBadge.textContent;
+    if (pVal >= 0.80) shMsg.textContent = "Núcleo prioritario de depósito aurífero";
+    else if (pVal >= 0.68) shMsg.textContent = "Veta o concentración aurífera probable";
+    else if (aVal >= 0.45) shMsg.textContent = "Cauce o terraza fluvial favorable para oro";
+    else if (pVal >= 0.55) shMsg.textContent = "Indicios minerales moderados en superficie";
+    else if (pVal >= 0.36) shMsg.textContent = "Indicio mineral débil de transición";
+    else if (nVal >= 0.48) shMsg.textContent = "Cubierto por vegetación densa (sin lectura óptica directa)";
+    else shMsg.textContent = "Sin señales significativas de alteración o placer";
+    const elevTxt = elevVal >= 0 ? ` · ${Math.round(elevVal)} msnm` : "";
+    shCoords.textContent = `${lat.toFixed(4)}, ${lng.toFixed(4)}${elevTxt}`;
+  }
 
   drawSpectralCurve(pi, row, col);
 }

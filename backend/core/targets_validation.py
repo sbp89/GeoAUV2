@@ -22,15 +22,38 @@ from backend.utils.geo_utils import utm_epsg_for_lonlat
 def _classify_target_legal_status(
     poly: Any,
     anm_vectors: Dict[str, Any] | None,
-) -> Tuple[str, bool, str]:
+) -> Tuple[str, bool, str, bool]:
     """
-    Cruza geométricamente cada polígono de blanco aurífero contra Títulos Vigentes y Solicitudes ANM.
-    Retorna `(legal_state, is_free_area, badge_color)`.
+    Cruza geométricamente cada polígono de blanco aurífero contra Áreas Protegidas RUNAP,
+    Zonas Restringidas ANM (étnicas/reserva especial), Títulos Vigentes y Solicitudes ANM.
+    Retorna `(legal_state, is_free_area, badge_color, is_env_restricted)`.
     """
     if not anm_vectors:
-        return "Área Libre (Sin Superposición Detectada)", True, "#10b981"
+        return "Área Libre (Sin Superposición Detectada)", True, "#10b981", False
 
     try:
+        for feat in (anm_vectors.get("areas_protegidas_runap", {}).get("features") or []):
+            geom_raw = feat.get("geometry")
+            if not geom_raw:
+                continue
+            r_geom = shape(geom_raw)
+            if poly.intersects(r_geom):
+                props = feat.get("properties") or {}
+                nm = str(props.get("ap_nombre") or props.get("NOMBRE") or "").strip()
+                label = f"⛔ Restricción Ambiental RUNAP ({nm})" if nm else "⛔ Restricción Ambiental RUNAP"
+                return label[:72], False, "#ef4444", True
+
+        for feat in (anm_vectors.get("zonas_restringidas", {}).get("features") or []):
+            geom_raw = feat.get("geometry")
+            if not geom_raw:
+                continue
+            z_geom = shape(geom_raw)
+            if poly.intersects(z_geom):
+                props = feat.get("properties") or {}
+                nm = str(props.get("NOMBRE") or props.get("TIPO_ZONA") or "").strip()
+                label = f"⚠️ Zona Restringida ANM ({nm})" if nm else "⚠️ Zona Restringida ANM"
+                return label[:68], False, "#f97316", True
+
         for feat in (anm_vectors.get("titulos_vigentes", {}).get("features") or []):
             geom_raw = feat.get("geometry")
             if not geom_raw:
@@ -40,7 +63,7 @@ def _classify_target_legal_status(
                 props = feat.get("properties") or {}
                 exp = str(props.get("CODIGO_EXPEDIENTE") or props.get("EXPEDIENTE") or props.get("ID") or "").strip()
                 label = f"Titulada ANM ({exp})" if exp else "Titulada ANM Vigente"
-                return label[:64], False, "#3b82f6"
+                return label[:64], False, "#3b82f6", False
 
         for feat in (anm_vectors.get("solicitudes_vigentes", {}).get("features") or []):
             geom_raw = feat.get("geometry")
@@ -51,11 +74,11 @@ def _classify_target_legal_status(
                 props = feat.get("properties") or {}
                 exp = str(props.get("CODIGO_EXPEDIENTE") or props.get("EXPEDIENTE") or "").strip()
                 label = f"En Solicitud ANM ({exp})" if exp else "En Solicitud ANM"
-                return label[:64], False, "#f59e0b"
+                return label[:64], False, "#f59e0b", False
     except Exception:
         pass
 
-    return "Área Libre (Solicitable)", True, "#10b981"
+    return "Área Libre (Solicitable)", True, "#10b981", False
 
 
 def extract_prioritized_targets(
@@ -181,7 +204,7 @@ def extract_prioritized_targets(
                 dom_cid = int(np.argmax(np.bincount(cl_vals)))
                 dom_alt = cluster_name_map.get(dom_cid, dom_alt)
 
-        legal_state, is_free_area, legal_color = _classify_target_legal_status(poly, anm_vectors)
+        legal_state, is_free_area, legal_color, is_env_restricted = _classify_target_legal_status(poly, anm_vectors)
 
         target_item = {
             "priority": priority,
@@ -197,6 +220,7 @@ def extract_prioritized_targets(
             "peak_lon": peak_lon,
             "legal_state": legal_state,
             "is_free_area": is_free_area,
+            "is_env_restricted": is_env_restricted,
             "legal_badge_color": legal_color,
             "geometry": mapping(poly),
         }

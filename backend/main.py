@@ -4,14 +4,20 @@ Plataforma Inteligente de Prospección Aurífera Multisensor, IA Geocientífica,
 """
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import math
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 import numpy as np
+from PIL import Image, ImageDraw
+from pyproj import Transformer
+from scipy.ndimage import distance_transform_edt
+from shapely.geometry import shape
+from shapely.ops import transform as shapely_transform
 
 from backend.config import (
     APP_NAME,
@@ -43,6 +49,7 @@ from backend.core.indices import (
     render_gold_hotspots_png_b64,
     render_rgb_composite_b64,
     render_scalar_png_b64,
+    render_subcanopy_corridors_png_b64,
 )
 from backend.core.ml_engine import (
     cosine_similarity_spectral,
@@ -55,6 +62,7 @@ from backend.core.prospectivity import (
     build_geoai_exploration_plan,
     compute_integrated_prospectivity,
     compute_mineral_favorability,
+    rasterize_sgc_spatial_fields,
 )
 from backend.core.report_generator import build_standalone_html_report
 from backend.core.structural import (
@@ -78,7 +86,7 @@ from backend.models import (
 from backend.services.anm_service import ANMService
 from backend.services.sgc_service import SGCService
 from backend.services.supabase_service import SupabaseService
-from backend.utils.geo_utils import bbox_to_geojson_polygon, point_to_bbox
+from backend.utils.geo_utils import bbox_to_geojson_polygon, point_to_bbox, utm_epsg_for_lonlat
 
 
 app = FastAPI(
@@ -309,10 +317,11 @@ def _build_methodology_audit(
             "category": "Geología y Metalogenia",
             "name": "Servicio Geológico Colombiano (SGC ArcGIS REST)",
             "status": "activo" if sgc_metrics.get("sgc_connected", True) else "respaldo",
-            "badge": f"{sgc_metrics.get('fault_count', 0)} Fallas · {sgc_metrics.get('deposit_count', 0)} Yac.",
+            "badge": f"{sgc_metrics.get('fault_count', 0)} Fallas · {sgc_metrics.get('lithology_class', 'Moderada')}",
             "detail": (
+                f"Litología: {sgc_metrics.get('dominant_lithology') or 'Consulta regional SGC'} · "
                 f"Falla más cercana: {sgc_metrics.get('nearest_fault_km', 'N/A')} km · "
-                f"Referencia: {sgc_metrics.get('nearest_deposit_name') or 'Consulta regional SGC'}."
+                f"Referencia: {sgc_metrics.get('nearest_deposit_name') or 'Modelo estructural'}."
             ),
         },
         {
@@ -321,7 +330,19 @@ def _build_methodology_audit(
             "name": "Agencia Nacional de Minería (ANM AnnA Minería)",
             "status": "activo",
             "badge": f"{prosp_summary.get('free_targets_count', 0)} Blancos Libres",
-            "detail": legal_status.get("status_summary", "Cruce geométrico por polígono contra títulos y solicitudes vigentes."),
+            "detail": legal_status.get("status_summary", "Cruce geométrico por polígono contra títulos, solicitudes y zonas étnicas."),
+        },
+        {
+            "id": "runap_env",
+            "category": "Restricción Ambiental",
+            "name": "Parques Nacionales Naturales (RUNAP Colombia)",
+            "status": "activo",
+            "badge": (
+                f"{legal_status.get('environmental_restrictions_count', 0)} Área(s) RUNAP"
+                if legal_status.get("environmental_restrictions_count", 0) > 0
+                else "Sin traslape RUNAP"
+            ),
+            "detail": legal_status.get("environmental_alert", "Sin restricciones ambientales RUNAP dentro del polígono evaluado."),
         },
         {
             "id": "ml_engine",
@@ -404,26 +425,186 @@ def _build_methodology_audit(
     }
 
 
+def _extract_polygon_geometry(geojson_obj: Optional[Dict[str, Any]]) -> Any:
+    """Extrae geometría Shapely poligonal desde Feature, FeatureCollection o Geometry."""
+    if not isinstance(geojson_obj, dict):
+        return None
+    gtype = geojson_obj.get("type")
+    if gtype == "Feature":
+        geom_raw = geojson_obj.get("geometry")
+        return shape(geom_raw) if geom_raw else None
+    if gtype == "FeatureCollection":
+        polys = []
+        for f in (geojson_obj.get("features") or []):
+            if isinstance(f, dict) and f.get("geometry"):
+                g = shape(f["geometry"])
+                if g.geom_type in ("Polygon", "MultiPolygon") and not g.is_empty:
+                    polys.append(g)
+        if not polys:
+            return None
+        merged = polys[0]
+        for p in polys[1:]:
+            merged = merged.union(p)
+        return merged
+    if gtype in ("Polygon", "MultiPolygon"):
+        return shape(geojson_obj)
+    return None
+
+
+def _prepare_custom_polygon(
+    polygon_geojson: Optional[Dict[str, Any]],
+) -> Optional[Tuple[List[float], float, int, np.ndarray, Dict[str, Any]]]:
+    """
+    Calcula bbox con margen, área geodésica real en hectáreas (UTM), resolución de grilla adaptativa
+    y máscara booleana para evaluar exclusivamente el lote/finca del usuario.
+    """
+    geom = _extract_polygon_geometry(polygon_geojson)
+    if geom is None or geom.is_empty or geom.geom_type not in ("Polygon", "MultiPolygon"):
+        return None
+    min_lon, min_lat, max_lon, max_lat = geom.bounds
+    if (max_lon - min_lon) < 1e-6 or (max_lat - min_lat) < 1e-6:
+        return None
+
+    c_lon = 0.5 * (min_lon + max_lon)
+    c_lat = 0.5 * (min_lat + max_lat)
+    epsg = utm_epsg_for_lonlat(c_lon, c_lat)
+    tf = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
+    geom_utm = shapely_transform(tf.transform, geom)
+    area_ha = round(max(float(geom_utm.area) / 10000.0, 0.05), 2)
+
+    # Margen mínimo de contexto satelital (~4%, al menos ~0.004 grados) para cálculos de borde
+    pad_lon = max((max_lon - min_lon) * 0.06, 0.0025)
+    pad_lat = max((max_lat - min_lat) * 0.06, 0.0025)
+    bbox = [
+        round(min_lon - pad_lon, 6),
+        round(min_lat - pad_lat, 6),
+        round(max_lon + pad_lon, 6),
+        round(max_lat + pad_lat, 6),
+    ]
+    eff_km = max((bbox[2] - bbox[0]) * 111.32, (bbox[3] - bbox[1]) * 111.32)
+    grid_size = 112 if eff_km <= 4.5 else 128
+
+    lon_span = max(bbox[2] - bbox[0], 1e-6)
+    lat_span = max(bbox[3] - bbox[1], 1e-6)
+    img = Image.new("L", (grid_size, grid_size), 0)
+    draw = ImageDraw.Draw(img)
+    polys = [geom] if geom.geom_type == "Polygon" else list(geom.geoms)
+    for poly in polys:
+        ext = [
+            (((lon - bbox[0]) / lon_span) * (grid_size - 1), ((bbox[3] - lat) / lat_span) * (grid_size - 1))
+            for lon, lat in poly.exterior.coords
+        ]
+        if len(ext) >= 3:
+            draw.polygon(ext, fill=1)
+        for interior in poly.interiors:
+            hole = [
+                (((lon - bbox[0]) / lon_span) * (grid_size - 1), ((bbox[3] - lat) / lat_span) * (grid_size - 1))
+                for lon, lat in interior.coords
+            ]
+            if len(hole) >= 3:
+                draw.polygon(hole, fill=0)
+
+    mask = np.asarray(img, dtype=bool)
+    if not np.any(mask):
+        return None
+
+    roi_feature = {
+        "type": "Feature",
+        "properties": {"name": "Lote Personalizado", "area_ha": area_ha},
+        "geometry": polygon_geojson.get("geometry", polygon_geojson) if isinstance(polygon_geojson, dict) else {},
+    }
+    return bbox, area_ha, grid_size, mask, roi_feature
+
+
+def _build_field_samples_proximity(
+    field_samples: Optional[List[Any]],
+    bbox: List[float],
+    grid_size: int,
+) -> Tuple[Optional[np.ndarray], List[Dict[str, Any]]]:
+    """Construye grilla de proximidad ponderada desde muestras de campo cargadas por el usuario."""
+    if not field_samples:
+        return None, []
+
+    min_lon, min_lat, max_lon, max_lat = bbox
+    lon_span = max(max_lon - min_lon, 1e-6)
+    lat_span = max(max_lat - min_lat, 1e-6)
+    mid_lat = 0.5 * (min_lat + max_lat)
+    px_m = 0.5 * (
+        (lon_span * 111320.0 * max(math.cos(math.radians(mid_lat)), 0.1)) / grid_size
+        + (lat_span * 111320.0) / grid_size
+    )
+
+    pos_mask = np.zeros((grid_size, grid_size), dtype=bool)
+    extra_occs: List[Dict[str, Any]] = []
+    for i, s in enumerate(field_samples):
+        lat_v = float(getattr(s, "lat", 0.0))
+        lon_v = float(getattr(s, "lon", 0.0))
+        grade_v = getattr(s, "grade_gt", None)
+        stype = str(getattr(s, "sample_type", "positivo") or "positivo").lower()
+        is_sterile = ("esteril" in stype or "negativ" in stype) or (grade_v is not None and float(grade_v) <= 0.0)
+        if is_sterile:
+            continue
+        if min_lon <= lon_v <= max_lon and min_lat <= lat_v <= max_lat:
+            col = int(np.clip(round(((lon_v - min_lon) / lon_span) * (grid_size - 1)), 0, grid_size - 1))
+            row = int(np.clip(round(((max_lat - lat_v) / lat_span) * (grid_size - 1)), 0, grid_size - 1))
+            pos_mask[row, col] = True
+        extra_occs.append({
+            "name": getattr(s, "label", None) or f"Muestra_Campo_{i + 1}",
+            "lat": lat_v,
+            "lon": lon_v,
+            "mineral": "Au",
+            "grade_gt": float(grade_v) if grade_v is not None else 1.5,
+        })
+
+    if not np.any(pos_mask):
+        return None, extra_occs
+    dist_m = distance_transform_edt(~pos_mask) * px_m
+    prox = np.exp(-dist_m / 420.0)
+    return prox, extra_occs
+
+
 @app.post("/api/analyze")
 async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
     preset_obj = next((p for p in DISTRICT_PRESETS if p["id"] == req.preset_id), None)
-    if req.bbox and len(req.bbox) == 4:
+    poly_prep = _prepare_custom_polygon(req.polygon_geojson)
+    if poly_prep is not None:
+        bbox, roi_area_ha, grid_size, roi_polygon_mask, custom_roi_feature = poly_prep
+        center_lon = round(0.5 * (bbox[0] + bbox[2]), 6)
+        center_lat = round(0.5 * (bbox[1] + bbox[3]), 6)
+        eff_roi_size_km = round(math.sqrt(max(roi_area_ha, 1.0) / 100.0), 2)
+        is_custom_polygon = True
+    elif req.bbox and len(req.bbox) == 4:
         bbox = [float(x) for x in req.bbox]
         center_lon = round(0.5 * (bbox[0] + bbox[2]), 6)
         center_lat = round(0.5 * (bbox[1] + bbox[3]), 6)
+        roi_area_ha = round((float(req.roi_size_km) ** 2) * 100.0, 2)
+        grid_size = ANALYSIS_GRID_SIZE
+        roi_polygon_mask = None
+        custom_roi_feature = None
+        eff_roi_size_km = float(req.roi_size_km)
+        is_custom_polygon = False
     else:
         center_lat = float(req.lat)
         center_lon = float(req.lon)
         bbox = point_to_bbox(center_lat, center_lon, size_km=req.roi_size_km)
+        roi_area_ha = round((float(req.roi_size_km) ** 2) * 100.0, 2)
+        grid_size = ANALYSIS_GRID_SIZE
+        roi_polygon_mask = None
+        custom_roi_feature = None
+        eff_roi_size_km = float(req.roi_size_km)
+        is_custom_polygon = False
 
-    roi_name = req.project_name or (preset_obj["name"] if preset_obj else f"Cuadrante_{center_lat:.4f}_{center_lon:.4f}")
-    is_neg_ctrl = (req.preset_id == "bogota_control") or (
-        4.60 <= center_lat <= 4.90 and -74.25 <= center_lon <= -73.98
+    roi_name = req.project_name or (
+        "Mi Lote / Finca Evaluada" if is_custom_polygon
+        else (preset_obj["name"] if preset_obj else f"Cuadrante_{center_lat:.4f}_{center_lon:.4f}")
     )
 
     known_occs: List[Dict[str, Any]] = list(req.known_occurrences or [])
     if not known_occs and preset_obj:
         known_occs.extend(preset_obj.get("known_occurrences", []))
+    field_samples_prox, sample_occs = _build_field_samples_proximity(req.field_samples, bbox, grid_size)
+    if sample_occs:
+        known_occs.extend(sample_occs)
     sb_deps = SupabaseService.get_reference_deposits(bbox)
     for d in sb_deps:
         if not any(abs(o["lat"] - d["lat"]) < 0.002 and abs(o["lon"] - d["lon"]) < 0.002 for o in known_occs):
@@ -436,13 +617,17 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
             })
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        fut_sgc = pool.submit(SGCService.get_geological_data, bbox, known_occs)
+        fut_sgc = pool.submit(SGCService.get_geological_data, bbox, known_occs, req.deposit_model)
         fut_anm = pool.submit(ANMService.get_cadastre_data, bbox)
-        fut_dem = pool.submit(fetch_or_synthesize_dem, bbox, ANALYSIS_GRID_SIZE)
+        fut_dem = pool.submit(fetch_or_synthesize_dem, bbox, grid_size)
 
         sgc_metrics, sgc_vectors = fut_sgc.result()
         legal_status, anm_vectors = fut_anm.result()
         dem_arr, dem_source = fut_dem.result()
+
+    # Solo activar respaldo de control negativo si no hubo litología SGC en modo offline para bogota_control
+    has_lito_sgc = bool((sgc_vectors.get("litologia") or {}).get("features"))
+    is_neg_ctrl = (req.preset_id == "bogota_control") and (not has_lito_sgc)
 
     slope_deg, lineament_01, structural_stats = compute_slope_and_lineaments(dem_arr, bbox)
 
@@ -456,7 +641,7 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
         sgc_metrics=sgc_metrics,
         known_occurrences=known_occs,
         is_negative_control=is_neg_ctrl,
-        grid_size=ANALYSIS_GRID_SIZE,
+        grid_size=grid_size,
         slope_deg=slope_deg,
         dem_arr=dem_arr,
     )
@@ -542,7 +727,14 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
         raw_indices=masked_indices,
     )
 
-    roi_area_ha = round((float(req.roi_size_km) ** 2) * 100.0, 2)
+    sgc_spatial = rasterize_sgc_spatial_fields(
+        bbox=bbox,
+        grid_size=grid_size,
+        sgc_vectors=sgc_vectors,
+        deposit_model=req.deposit_model,
+        default_litho_fertility=float(sgc_metrics.get("lithology_fertility_score", 0.50)),
+    )
+
     iw_dict = req.integrated_weights.model_dump() if req.integrated_weights else None
     prospectivity_01, prosp_summary = compute_integrated_prospectivity(
         favorability_01=favorability_01,
@@ -557,8 +749,16 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
         alluvial_active_pct=alluvial_active_pct,
         strict_evidence_mask=req.strict_evidence_mask,
         roi_area_ha=roi_area_ha,
+        sgc_spatial=sgc_spatial,
+        greenfield_mode=req.greenfield_mode,
+        roi_polygon_mask=roi_polygon_mask,
+        field_samples_prox=field_samples_prox,
     )
     prosp_summary["structural_stats"] = structural_stats
+
+    if roi_polygon_mask is not None:
+        prospectivity_01 = np.where(roi_polygon_mask, prospectivity_01, np.nan)
+        favorability_01 = np.where(roi_polygon_mask, favorability_01, np.nan)
 
     targets, targets_geojson, targets_csv = extract_prioritized_targets(
         prospectivity_01=prospectivity_01,
@@ -630,6 +830,13 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
             prospectivity_01, cmap_name="inferno_gold", alpha_valid=230, transparent_below=0.25
         ),
         "gold_classic": render_gold_classic_glow_png_b64(prospectivity_01, cutoff=0.30),
+        "subcanopy_corridors": render_subcanopy_corridors_png_b64(
+            lineament_01=lineament_01,
+            fault_prox=sgc_spatial["fault_prox"],
+            evidence_mask=np.isfinite(prospectivity_01),
+            ndvi=raw_indices["ndvi"],
+            roi_polygon_mask=roi_polygon_mask,
+        ),
         "alluvial_placer": render_alluvial_placer_png_b64(
             cube["ALLUVIAL_POWER"], cube["TURBID_WATER"]
         ),
@@ -738,9 +945,13 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
             "preset_id": req.preset_id,
             "center_lat": center_lat,
             "center_lon": center_lon,
-            "roi_size_km": req.roi_size_km,
+            "roi_size_km": eff_roi_size_km,
+            "roi_area_ha": roi_area_ha,
+            "is_custom_polygon": is_custom_polygon,
+            "greenfield_mode": req.greenfield_mode,
+            "field_samples_count": len(req.field_samples or []),
             "bbox": bbox,
-            "roi_geojson": bbox_to_geojson_polygon(bbox, {"name": roi_name}),
+            "roi_geojson": custom_roi_feature if custom_roi_feature is not None else bbox_to_geojson_polygon(bbox, {"name": roi_name}),
             "timestamp": now_iso,
         },
         "diagnostics": diagnostics,

@@ -9,7 +9,13 @@ from typing import Any, Dict, List, Tuple
 import urllib.parse
 import urllib.request
 
-from backend.config import ANM_RESERVA_URLS, ANM_SOLICITUDES_URLS, ANM_TITULOS_URLS
+from backend.config import (
+    ANM_INDIGENA_URLS,
+    ANM_RESERVA_URLS,
+    ANM_SOLICITUDES_URLS,
+    ANM_TITULOS_URLS,
+    RUNAP_URLS,
+)
 
 
 class ANMService:
@@ -84,21 +90,31 @@ class ANMService:
                     "active_titles_count": 0,
                     "applications_count": 0,
                     "restricted_areas_count": 0,
+                    "environmental_restrictions_count": 0,
+                    "ethnic_restricted_count": 0,
+                    "protected_areas_names": [],
+                    "environmental_alert": "Fuera de cobertura RUNAP Colombia",
                     "titles_details": [],
                 },
                 {
                     "titulos_vigentes": {"type": "FeatureCollection", "features": []},
                     "solicitudes_vigentes": {"type": "FeatureCollection", "features": []},
+                    "areas_protegidas_runap": {"type": "FeatureCollection", "features": []},
+                    "zonas_restringidas": {"type": "FeatureCollection", "features": []},
                 },
             )
 
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            f_tit = ex.submit(ANMService._fetch_anm_cascade, ANM_TITULOS_URLS, bbox, 3.8)
-            f_sol = ex.submit(ANMService._fetch_anm_cascade, ANM_SOLICITUDES_URLS, bbox, 3.8)
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            f_tit = ex.submit(ANMService._fetch_anm_cascade, ANM_TITULOS_URLS, bbox, 3.4)
+            f_sol = ex.submit(ANMService._fetch_anm_cascade, ANM_SOLICITUDES_URLS, bbox, 3.4)
             f_res = ex.submit(ANMService._fetch_anm_cascade, ANM_RESERVA_URLS, bbox, 3.2)
+            f_etn = ex.submit(ANMService._fetch_anm_cascade, ANM_INDIGENA_URLS, bbox, 3.2)
+            f_run = ex.submit(ANMService._fetch_anm_cascade, RUNAP_URLS, bbox, 3.4)
             titulos = f_tit.result()
             solicitudes = f_sol.result()
             reservas = f_res.result()
+            etnicas = f_etn.result()
+            runap = f_run.result()
 
         details = []
         for t in titulos[:20]:
@@ -116,6 +132,23 @@ class ANMService:
                 "area_ha": area_v,
             })
 
+        protected_names: List[str] = []
+        for rf in runap:
+            rp = rf.get("properties") or {}
+            nm = str(rp.get("ap_nombre") or rp.get("NOMBRE") or "").strip()
+            cat = str(rp.get("ap_categoria") or rp.get("CATEGORIA") or "").strip()
+            if nm:
+                lbl = f"{nm} ({cat})" if cat else nm
+                if lbl not in protected_names:
+                    protected_names.append(lbl[:90])
+            if len(protected_names) >= 5:
+                break
+
+        if runap:
+            env_alert = f"⛔ Intersecta {len(runap)} Área(s) Protegida(s) RUNAP: {', '.join(protected_names) or 'Área Ambiental Protegida'}"
+        else:
+            env_alert = "✅ Sin superposición con áreas protegidas RUNAP"
+
         if len(titulos) > 0:
             summary = f"Área con {len(titulos)} Título(s) Minero(s) Vigente(s) (ANM)"
         elif len(solicitudes) > 0:
@@ -123,16 +156,23 @@ class ANMService:
         else:
             summary = "Área Libre de Títulos y Solicitudes Registradas (ANM — Potencialmente Solicitable)"
 
+        zonas_restr = list(reservas) + list(etnicas)
         return (
             {
                 "status_summary": summary,
                 "active_titles_count": len(titulos),
                 "applications_count": len(solicitudes),
-                "restricted_areas_count": len(reservas),
+                "restricted_areas_count": len(zonas_restr),
+                "environmental_restrictions_count": len(runap),
+                "ethnic_restricted_count": len(etnicas),
+                "protected_areas_names": protected_names,
+                "environmental_alert": env_alert,
                 "titles_details": details,
             },
             {
                 "titulos_vigentes": {"type": "FeatureCollection", "features": titulos},
                 "solicitudes_vigentes": {"type": "FeatureCollection", "features": solicitudes},
+                "areas_protegidas_runap": {"type": "FeatureCollection", "features": runap},
+                "zonas_restringidas": {"type": "FeatureCollection", "features": zonas_restr},
             },
         )
