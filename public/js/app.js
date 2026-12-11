@@ -1519,8 +1519,8 @@ async function loadCatalog() {
   const depQuick = document.getElementById("inpDepositModelQuick");
   depSel.innerHTML = modelHtml;
   depQuick.innerHTML = modelHtml;
-  depSel.value = "orogenico_vetas";
-  depQuick.value = "orogenico_vetas";
+  depSel.value = "auto_dual";
+  depQuick.value = "auto_dual";
   updateDepositDescription();
 
   const yoloEl = document.getElementById("yoloCatalogList");
@@ -1894,6 +1894,11 @@ function renderSimpleVerdictAndColorScale(data) {
 
   // Píldora Litología SGC y Alerta Ambiental RUNAP
   const sgcM = data.sgc_metrics || {};
+  const depModelUsed = data.favorability_info?.deposit_model || "";
+  const aluvActive = Number(data.diagnostics?.alluvial_mining_active_pct || 0);
+  const needsDualHint =
+    !["auto_dual", "aluvial_placer"].includes(depModelUsed) &&
+    (aluvActive >= 3.0 || Boolean(sgcM.alluvial_geology_present));
   const lithoPill = document.getElementById("verdictLithoPill");
   if (lithoPill) {
     if (sgcM.dominant_lithology) {
@@ -1902,7 +1907,10 @@ function renderSimpleVerdictAndColorScale(data) {
         ? "favorable"
         : ((lc.includes("desfavorable") || lc.includes("estéril")) ? "desfavorable" : "");
       lithoPill.className = `verdict-subpill ${cls}`;
-      lithoPill.innerHTML = `🪨 <strong>Roca Caja (SGC):</strong> ${sgcM.dominant_lithology} · <em>${sgcM.lithology_class || "Moderada"}</em>`;
+      const hintBtn = needsDualHint
+        ? `<div style="margin-top:6px;"><button type="button" class="btn-xs" onclick="window.switchToAutoDual()">🌊 Zona aluvial detectada → Cambiar a Automático Dual</button></div>`
+        : "";
+      lithoPill.innerHTML = `🪨 <strong>Roca Caja (SGC):</strong> ${sgcM.dominant_lithology} · <em>${sgcM.lithology_class || "Moderada"}</em>${hintBtn}`;
       lithoPill.classList.remove("hidden");
     } else {
       lithoPill.classList.add("hidden");
@@ -2002,6 +2010,14 @@ window.zoomToTarget = function (lat, lon) {
   setTimeout(() => {
     map.flyTo([lat, lon], 16, { duration: 0.75 });
   }, 80);
+};
+
+window.switchToAutoDual = function () {
+  document.getElementById("inpDepositModel").value = "auto_dual";
+  document.getElementById("inpDepositModelQuick").value = "auto_dual";
+  updateDepositDescription();
+  syncSimpleSelectorsFromTechnical();
+  runPipeline();
 };
 
 /* ============================================================================

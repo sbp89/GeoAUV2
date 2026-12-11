@@ -229,7 +229,7 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         r_health = self.client.get("/api/health")
         self.assertEqual(r_health.status_code, 200)
         self.assertEqual(r_health.json()["system"], "GeoAuV2")
-        self.assertEqual(r_health.json()["version"], "2.4.1")
+        self.assertEqual(r_health.json()["version"], "2.4.2")
 
         r_cat = self.client.get("/api/catalog")
         self.assertEqual(r_cat.status_code, 200)
@@ -448,6 +448,40 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         self.assertIsNotNone(prox)
         self.assertGreaterEqual(float(np.max(prox)), 0.90)
         self.assertEqual(len(occs), 1)
+
+        # 4. Litología N2-Sc real de El Bagre (conglomerados y turbas) no debe falsamente marcarse estéril, y Q1-l lacustre sí
+        s_n2sc, lbl_n2sc = SGCService.classify_lithology_fertility(
+            "N2-Sc",
+            "Conglomerados, y arenitas líticas conglomeráticas intercaladas con arcillolitas, limolitas y turbas.",
+            "auto_dual",
+        )
+        self.assertGreaterEqual(s_n2sc, 0.85)
+        self.assertNotIn("Estéril", lbl_n2sc)
+
+        s_q1l, lbl_q1l = SGCService.classify_lithology_fertility(
+            "Q1-l",
+            "Arcillas, turbas, y arcillas arenosas con niveles delgados de gravas",
+            "aluvial_placer",
+        )
+        self.assertLessEqual(s_q1l, 0.20)
+        self.assertIn("Lacustre", lbl_q1l)
+
+        # 5. El Bagre (7.9368, -74.8323, 2x2 km) en modo auto_dual debe detectar focos y potencial >= 65
+        r_eb = self.client.post("/api/analyze", json={
+            "lat": 7.9368,
+            "lon": -74.8323,
+            "roi_size_km": 2.0,
+            "deposit_model": "auto_dual",
+            "ndvi_threshold": 0.50,
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_eb.status_code, 200)
+        d_eb = r_eb.json()
+        self.assertLess(d_eb["diagnostics"]["mask_stats"]["cloud_nodata_pct"], 20.0)
+        self.assertGreaterEqual(d_eb["prospectivity_summary"]["mpi"], 65.0)
+        self.assertTrue(d_eb["prospectivity_summary"]["gold_verdict"]["has_gold_evidence"])
+        self.assertGreaterEqual(len(d_eb["targets"]), 1)
+        self.assertGreaterEqual(d_eb["sgc_metrics"]["lithology_fertility_score"], 0.80)
 
     def test_auth_login_and_user_creation_lifecycle(self) -> None:
         # 1. Sin token debe rechazar acceso a /api/auth/me y /api/auth/users

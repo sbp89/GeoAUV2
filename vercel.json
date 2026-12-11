@@ -6,6 +6,17 @@
       "maxDuration": 60
     }
   },
+  "headers": [
+    {
+      "source": "/(|index\\.html|js/.*|css/.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, must-revalidate"
+        }
+      ]
+    }
+  ],
   "crons": [
     {
       "path": "/api/cron/sync-mining",

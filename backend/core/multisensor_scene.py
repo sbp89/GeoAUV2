@@ -122,7 +122,15 @@ def _search_stac_sentinel2_cascade(
                 feats = body.get("features") or []
                 if feats:
                     feats_sorted = sorted(
-                        feats, key=lambda f: float((f.get("properties") or {}).get("eo:cloud_cover", 99.0))
+                        feats,
+                        key=lambda f: (
+                            round(
+                                float((f.get("properties") or {}).get("eo:cloud_cover", 99.0))
+                                + 0.35 * float((f.get("properties") or {}).get("s2:nodata_pixel_percentage", 0.0)),
+                                2,
+                            ),
+                            str(f.get("id", "")),
+                        ),
                     )
                     best = feats_sorted[0]
                     props = best.get("properties") or {}

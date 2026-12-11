@@ -5,6 +5,7 @@ y degradación continua para regiones internacionales.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 import ssl
 from typing import Any, Dict, List, Tuple
 import urllib.parse
@@ -116,23 +117,36 @@ class SGCService:
     ) -> Tuple[float, str]:
         """Evalúa la fertilidad metalogénica real de la unidad litológica SGC según el modelo de oro."""
         txt = f"{simbolo or ''} {descripcion or ''}".lower()
+        is_hard_lacustrine = any(
+            k in txt
+            for k in (
+                "lacustr", "diatomea", "q1-l", "q-l",
+                "evaporit", "humedal", "arcillas, turbas", "salin", "halit", "yeso",
+            )
+        )
+        is_explicit_alluvial = (not is_hard_lacustrine) and any(
+            k in txt for k in ("q-al", "q-t", "qal", "q1-a", "q2-a", "n2-sc", "conglomerad")
+        )
+        is_lacustrine_sterile = is_hard_lacustrine or (
+            (not is_explicit_alluvial)
+            and (any(k in txt for k in ("turba",)) or bool(re.search(r"\b(sal|sales)\b", txt)))
+        )
+        if is_lacustrine_sterile:
+            return 0.14, "Cuenca Lacustre / Sedimento Estéril"
+
         if deposit_model == "auto_dual":
-            if any(k in txt for k in ("lacustr", "turba", "diatomea", "q1-l", "q-l", "evaporit", "sal", "humedal", "arcillas, turbas")):
-                return 0.14, "Cuenca Lacustre / Sedimento Estéril"
             f_hard, l_hard = SGCService.classify_lithology_fertility(simbolo, descripcion, "orogenico_vetas")
             f_aluv, l_aluv = SGCService.classify_lithology_fertility(simbolo, descripcion, "aluvial_placer")
             return (f_aluv, l_aluv) if f_aluv > f_hard else (f_hard, l_hard)
 
         if deposit_model == "aluvial_placer":
-            if any(k in txt for k in ("q-al", "q-t", "qal", "q1-a", "q2-a", "n2-sc", "aluvial", "terraza", "grava", "abanico", "fluvial", "cauce")):
+            if is_explicit_alluvial or any(
+                k in txt for k in ("aluvial", "terraza", "grava", "abanico", "fluvial", "cauce", "conglomerad")
+            ):
                 return 0.90, "Unidad Aluvial / Terraza Cuaternaria"
-            if any(k in txt for k in ("lacustr", "turba", "diatomea", "q1-l", "q-l", "humedal")):
-                return 0.22, "Cuenca Lacustre / Turbera"
             return 0.18, "Roca Maciza / Sin Aluvión"
 
         # Modelos de roca dura (vetas orogénicas, epitermales, pórfidos)
-        if any(k in txt for k in ("lacustr", "turba", "diatomea", "q1-l", "q-l", "evaporit", "sal", "humedal", "arcillas, turbas")):
-            return 0.14, "Cuenca Lacustre / Sedimento Estéril"
         if any(
             k in txt
             for k in (
@@ -143,8 +157,10 @@ class SGCService:
             )
         ):
             return 0.86, "Roca Caja Favorable (Ígnea/Metamórfica)"
-        if any(k in txt for k in ("q-al", "q-t", "qal", "q1-a", "q2-a", "n2-sc", "aluvial", "terraza", "fluvial")):
-            return 0.24, "Sedimentaria / Cobertura Aluvial"
+        if is_explicit_alluvial or any(
+            k in txt for k in ("aluvial", "terraza", "fluvial", "conglomerad")
+        ):
+            return 0.28, "Cobertura Aluvial / Conglomerados"
         return 0.46, "Sedimentaria / Cobertura Moderada"
 
     @staticmethod
@@ -203,11 +219,11 @@ class SGCService:
             )
 
         with ThreadPoolExecutor(max_workers=5) as ex:
-            f_fallas = ex.submit(SGCService._fetch_arcgis_cascade, SGC_FALLAS_URLS, bbox, 0.04, 3.8)
-            f_deps = ex.submit(SGCService._fetch_arcgis_cascade, SGC_DEPOSITOS_URLS, bbox, 0.05, 3.8)
-            f_anom = ex.submit(SGCService._fetch_arcgis_cascade, SGC_ANOMALIAS_GEOQ_URLS, bbox, 0.04, 3.8)
-            f_lin = ex.submit(SGCService._fetch_arcgis_cascade, SGC_GEOFISICA_LINEAMIENTOS_URLS, bbox, 0.04, 3.8)
-            f_lito = ex.submit(SGCService._fetch_arcgis_cascade, SGC_LITOLOGIA_URLS, bbox, 0.03, 3.8)
+            f_fallas = ex.submit(SGCService._fetch_arcgis_cascade, SGC_FALLAS_URLS, bbox, 0.04, 5.5)
+            f_deps = ex.submit(SGCService._fetch_arcgis_cascade, SGC_DEPOSITOS_URLS, bbox, 0.05, 5.5)
+            f_anom = ex.submit(SGCService._fetch_arcgis_cascade, SGC_ANOMALIAS_GEOQ_URLS, bbox, 0.04, 5.5)
+            f_lin = ex.submit(SGCService._fetch_arcgis_cascade, SGC_GEOFISICA_LINEAMIENTOS_URLS, bbox, 0.04, 5.5)
+            f_lito = ex.submit(SGCService._fetch_arcgis_cascade, SGC_LITOLOGIA_URLS, bbox, 0.03, 5.5)
 
             fallas_features = list(f_fallas.result())
             depositos_features = list(f_deps.result())
@@ -284,6 +300,7 @@ class SGCService:
         alluvial_unit = None
         lito_enriched: List[Dict[str, Any]] = []
         weighted_ferts: List[Tuple[float, float]] = []
+        lacustrine_area_weight = 0.0
         dominant_litho = None
         max_area_seen = -1.0
         roi_box = shp_box(bbox[0], bbox[1], bbox[2], bbox[3])
@@ -305,6 +322,8 @@ class SGCService:
                     w_area = 1.0
 
             weighted_ferts.append((fert_score, w_area))
+            if "Lacustre" in fert_lbl or "Estéril" in fert_lbl:
+                lacustrine_area_weight += w_area
             props["fertility_score"] = fert_score
             props["fertility_label"] = fert_lbl
             lito_enriched.append({
@@ -327,10 +346,13 @@ class SGCService:
         if weighted_ferts:
             total_w = sum(w for _, w in weighted_ferts) or 1.0
             litho_score_mean = round(sum(s * w for s, w in weighted_ferts) / total_w, 3)
+            lacustrine_share = lacustrine_area_weight / total_w
             if litho_score_mean >= 0.65:
                 litho_class = "Favorable"
-            elif litho_score_mean <= 0.25:
+            elif lacustrine_share >= 0.45 or litho_score_mean <= 0.22:
                 litho_class = "Desfavorable / Lacustre"
+            elif litho_score_mean < 0.35 and alluvial_present:
+                litho_class = "Cobertura Aluvial (Usar Dual/Aluvial)"
             else:
                 litho_class = "Moderada"
         else:

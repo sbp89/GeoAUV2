@@ -353,7 +353,7 @@ def fetch_sentinel2_l2a_cog_cube(
                 primary_feat = cand_feat
                 primary_data = cand_data
                 used_idx = idx
-            if cand_bad_pct < 95.0:
+            if cand_bad_pct < 15.0:
                 break
 
         if primary_data is None or primary_feat is None:

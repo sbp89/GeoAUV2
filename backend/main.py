@@ -1134,4 +1134,7 @@ if os.path.isdir(PUBLIC_DIR):
 
     @app.get("/", include_in_schema=False)
     async def serve_spa_index() -> FileResponse:
-        return FileResponse(os.path.join(PUBLIC_DIR, "index.html"))
+        return FileResponse(
+            os.path.join(PUBLIC_DIR, "index.html"),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"},
+        )

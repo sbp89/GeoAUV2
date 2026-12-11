@@ -523,7 +523,7 @@ def render_gold_hotspots_png_b64(
         rgba[active, 2] = np.interp(v, xp, b_st).astype(np.uint8)
 
         rel = np.clip((v - cutoff) / max(1.0 - cutoff, 1e-4), 0.0, 1.0)
-        alpha = np.clip(np.power(rel, 0.72) * 228.0 + 24.0, 0.0, 248.0).astype(np.uint8)
+        alpha = np.clip(np.power(rel, 0.62) * 195.0 + 55.0, 55.0, 250.0).astype(np.uint8)
         rgba[active, 3] = alpha
 
         # Isolíneas estrictamente al interior de roca observable para evitar falsos bordes de bosque

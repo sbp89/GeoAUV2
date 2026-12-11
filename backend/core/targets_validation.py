@@ -119,15 +119,6 @@ def extract_prioritized_targets(
     d_lon = (max_lon - min_lon) / float(w)
     d_lat = (max_lat - min_lat) / float(h)
 
-    eff_thr = float(threshold)
-    binary = np.isfinite(prospectivity_01) & (prospectivity_01 >= eff_thr)
-    if not np.any(binary) and float(np.nanmax(prospectivity_01)) >= 0.58:
-        eff_thr = round(max(0.56, float(np.nanpercentile(prospectivity_01, 88))), 3)
-        binary = np.isfinite(prospectivity_01) & (prospectivity_01 >= eff_thr)
-
-    structure_8 = np.ones((3, 3), dtype=int)
-    labeled, n_comp = nd_label(binary, structure=structure_8)
-
     cluster_name_map = {}
     if clusters_meta:
         for cm in clusters_meta:
@@ -137,97 +128,106 @@ def extract_prioritized_targets(
     dy_m = d_lat * 111320.0
     row_areas_ha = (dy_m * (d_lon * 111320.0 * np.maximum(np.cos(np.radians(row_lats)), 0.05))) / 10000.0
     total_roi_ha = float(np.sum(row_areas_ha) * w)
-
-    # En distritos andinos tropicales donde el bosque denso deja < 38% de ventanas de roca observable
-    # o en predios pequeños (< 250 ha como cuadrantes 1x1 km), adaptar área mínima para capturar afloramientos reales.
     observable_ratio = float(np.mean(np.isfinite(prospectivity_01)))
-    comp_areas = [float(np.sum(row_areas_ha[np.where(labeled == cid)[0]])) for cid in range(1, n_comp + 1)]
-    eff_min_area_ha = float(min_area_ha)
-    if observable_ratio < 0.38:
-        eff_min_area_ha = round(max(0.35, float(min_area_ha) * 0.35), 2)
-    elif comp_areas and max(comp_areas) < eff_min_area_ha:
-        relaxed_area = round(max(0.32, float(min_area_ha) * 0.25), 2)
-        if max(comp_areas) >= relaxed_area:
-            eff_min_area_ha = relaxed_area
-    if total_roi_ha < 250.0:
-        eff_min_area_ha = min(eff_min_area_ha, round(max(0.12, total_roi_ha * 0.0035), 2))
+    structure_8 = np.ones((3, 3), dtype=int)
 
-    targets: List[Dict[str, Any]] = []
+    def _extract_for_threshold(thr_val: float) -> Tuple[List[Dict[str, Any]], float]:
+        binary = np.isfinite(prospectivity_01) & (prospectivity_01 >= thr_val)
+        labeled, n_comp = nd_label(binary, structure=structure_8)
+
+        comp_areas = [float(np.sum(row_areas_ha[np.where(labeled == cid)[0]])) for cid in range(1, n_comp + 1)]
+        local_min_ha = float(min_area_ha)
+        if observable_ratio < 0.38:
+            local_min_ha = round(max(0.35, float(min_area_ha) * 0.35), 2)
+        elif comp_areas and max(comp_areas) < local_min_ha:
+            relaxed_area = round(max(0.32, float(min_area_ha) * 0.25), 2)
+            if max(comp_areas) >= relaxed_area:
+                local_min_ha = relaxed_area
+        if total_roi_ha < 250.0:
+            local_min_ha = min(local_min_ha, round(max(0.12, total_roi_ha * 0.0035), 2))
+
+        out_targets: List[Dict[str, Any]] = []
+        for comp_id in range(1, n_comp + 1):
+            ys, xs = np.where(labeled == comp_id)
+            if ys.size == 0:
+                continue
+            area_ha = float(np.sum(row_areas_ha[ys]))
+            if area_ha < local_min_ha:
+                continue
+
+            vals = prospectivity_01[ys, xs]
+            score_max = float(np.max(vals))
+            score_mean = float(np.mean(vals))
+
+            peak_local_idx = int(np.argmax(vals))
+            peak_r = int(ys[peak_local_idx])
+            peak_c = int(xs[peak_local_idx])
+            peak_lat = round(float(max_lat - (peak_r + 0.5) * d_lat), 6)
+            peak_lon = round(float(min_lon + (peak_c + 0.5) * d_lon), 6)
+
+            if score_max >= 0.80 or (score_mean >= 0.70 and area_ha >= 5.0):
+                priority = "Prioridad 1 — Alta"
+                p_code = "P1"
+                p_color = "#ff3b30"
+            elif score_max >= 0.65 or score_mean >= 0.55:
+                priority = "Prioridad 2 — Media"
+                p_code = "P2"
+                p_color = "#f39c12"
+            else:
+                priority = "Prioridad 3 — Exploratoria"
+                p_code = "P3"
+                p_color = "#f1c40f"
+
+            cells = [
+                box(
+                    min_lon + int(c) * d_lon,
+                    max_lat - (int(r) + 1) * d_lat,
+                    min_lon + (int(c) + 1) * d_lon,
+                    max_lat - int(r) * d_lat,
+                )
+                for r, c in zip(ys, xs)
+            ]
+            poly = unary_union(cells).simplify(d_lon * 0.22, preserve_topology=True)
+            rep_pt = poly.representative_point()
+
+            dom_alt = "Alteración Hidrotermal Aurífera"
+            if cluster_labels is not None:
+                cl_vals = cluster_labels[ys, xs]
+                cl_vals = cl_vals[cl_vals > 0]
+                if cl_vals.size > 0:
+                    dom_cid = int(np.argmax(np.bincount(cl_vals)))
+                    dom_alt = cluster_name_map.get(dom_cid, dom_alt)
+
+            legal_state, is_free_area, legal_color, is_env_restricted = _classify_target_legal_status(poly, anm_vectors)
+
+            out_targets.append({
+                "priority": priority,
+                "priority_code": p_code,
+                "color": p_color,
+                "area_ha": round(area_ha, 2),
+                "score_max": round(score_max, 4),
+                "score_mean": round(score_mean, 4),
+                "dominant_alteration": dom_alt,
+                "lat": round(float(rep_pt.y), 6),
+                "lon": round(float(rep_pt.x), 6),
+                "peak_lat": peak_lat,
+                "peak_lon": peak_lon,
+                "legal_state": legal_state,
+                "is_free_area": is_free_area,
+                "is_env_restricted": is_env_restricted,
+                "legal_badge_color": legal_color,
+                "geometry": mapping(poly),
+            })
+        return out_targets, local_min_ha
+
+    eff_thr = float(threshold)
+    targets, eff_min_area_ha = _extract_for_threshold(eff_thr)
+    valid_vals = prospectivity_01[np.isfinite(prospectivity_01)]
+    if not targets and valid_vals.size > 0 and float(np.max(valid_vals)) >= 0.58:
+        eff_thr = round(max(0.56, min(eff_thr - 0.04, float(np.percentile(valid_vals, 88)))), 3)
+        targets, eff_min_area_ha = _extract_for_threshold(eff_thr)
+
     features: List[Dict[str, Any]] = []
-
-    for comp_id in range(1, n_comp + 1):
-        ys, xs = np.where(labeled == comp_id)
-        if ys.size == 0:
-            continue
-        area_ha = float(np.sum(row_areas_ha[ys]))
-        if area_ha < eff_min_area_ha:
-            continue
-
-        vals = prospectivity_01[ys, xs]
-        score_max = float(np.max(vals))
-        score_mean = float(np.mean(vals))
-
-        # Coordenada exacta del píxel de máxima anomalía aurífera (Foco Bullseye)
-        peak_local_idx = int(np.argmax(vals))
-        peak_r = int(ys[peak_local_idx])
-        peak_c = int(xs[peak_local_idx])
-        peak_lat = round(float(max_lat - (peak_r + 0.5) * d_lat), 6)
-        peak_lon = round(float(min_lon + (peak_c + 0.5) * d_lon), 6)
-
-        if score_max >= 0.80 or (score_mean >= 0.70 and area_ha >= 5.0):
-            priority = "Prioridad 1 — Alta"
-            p_code = "P1"
-            p_color = "#ff3b30"
-        elif score_max >= 0.65 or score_mean >= 0.55:
-            priority = "Prioridad 2 — Media"
-            p_code = "P2"
-            p_color = "#f39c12"
-        else:
-            priority = "Prioridad 3 — Exploratoria"
-            p_code = "P3"
-            p_color = "#f1c40f"
-
-        cells = [
-            box(
-                min_lon + int(c) * d_lon,
-                max_lat - (int(r) + 1) * d_lat,
-                min_lon + (int(c) + 1) * d_lon,
-                max_lat - int(r) * d_lat,
-            )
-            for r, c in zip(ys, xs)
-        ]
-        poly = unary_union(cells).simplify(d_lon * 0.22, preserve_topology=True)
-        rep_pt = poly.representative_point()
-
-        dom_alt = "Alteración Hidrotermal Aurífera"
-        if cluster_labels is not None:
-            cl_vals = cluster_labels[ys, xs]
-            cl_vals = cl_vals[cl_vals > 0]
-            if cl_vals.size > 0:
-                dom_cid = int(np.argmax(np.bincount(cl_vals)))
-                dom_alt = cluster_name_map.get(dom_cid, dom_alt)
-
-        legal_state, is_free_area, legal_color, is_env_restricted = _classify_target_legal_status(poly, anm_vectors)
-
-        target_item = {
-            "priority": priority,
-            "priority_code": p_code,
-            "color": p_color,
-            "area_ha": round(area_ha, 2),
-            "score_max": round(score_max, 4),
-            "score_mean": round(score_mean, 4),
-            "dominant_alteration": dom_alt,
-            "lat": round(float(rep_pt.y), 6),
-            "lon": round(float(rep_pt.x), 6),
-            "peak_lat": peak_lat,
-            "peak_lon": peak_lon,
-            "legal_state": legal_state,
-            "is_free_area": is_free_area,
-            "is_env_restricted": is_env_restricted,
-            "legal_badge_color": legal_color,
-            "geometry": mapping(poly),
-        }
-        targets.append(target_item)
 
     p_order = {"P1": 0, "P2": 1, "P3": 2}
     targets.sort(key=lambda t: (p_order.get(t["priority_code"], 9), -t["score_max"], -t["score_mean"]))
