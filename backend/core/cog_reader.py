@@ -319,7 +319,7 @@ def fetch_sentinel2_l2a_cog_cube(
 
     min_lon, min_lat, max_lon, max_lat = bbox_wgs84
     roi_width_m = abs(max_lon - min_lon) * 111320.0 * max(math.cos(math.radians(0.5 * (min_lat + max_lat))), 0.1)
-    target_res_m = max(20.0, min(60.0, roi_width_m / max(grid_size, 32)))
+    target_res_m = max(10.0, min(60.0, roi_width_m / max(grid_size, 32)))
 
     band_specs = [
         ("S2_B2", "blue", False),
@@ -748,7 +748,7 @@ def fetch_sentinel1_sar_rtc_cog(
 
     min_lon, min_lat, max_lon, max_lat = bbox_wgs84
     roi_width_m = abs(max_lon - min_lon) * 111320.0 * max(math.cos(math.radians(0.5 * (min_lat + max_lat))), 0.1)
-    target_res_m = max(20.0, min(50.0, roi_width_m / max(grid_size, 32)))
+    target_res_m = max(10.0, min(50.0, roi_width_m / max(grid_size, 32)))
 
     tr = Transformer.from_crs("EPSG:4326", f"EPSG:{int(epsg_raw)}", always_xy=True)
     xs, ys = zip(

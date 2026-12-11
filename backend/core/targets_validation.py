@@ -90,6 +90,7 @@ def extract_prioritized_targets(
     clusters_meta: List[Dict[str, Any]] | None = None,
     anm_vectors: Dict[str, Any] | None = None,
     is_open_ocean: bool = False,
+    domain_area_ha: float | None = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
     """
     Extrae y clasifica blancos de exploración aurífera por encima de `threshold` con área >= `min_area_ha`,
@@ -128,6 +129,7 @@ def extract_prioritized_targets(
     dy_m = d_lat * 111320.0
     row_areas_ha = (dy_m * (d_lon * 111320.0 * np.maximum(np.cos(np.radians(row_lats)), 0.05))) / 10000.0
     total_roi_ha = float(np.sum(row_areas_ha) * w)
+    ref_area_ha = float(domain_area_ha) if domain_area_ha is not None else total_roi_ha
     observable_ratio = float(np.mean(np.isfinite(prospectivity_01)))
     structure_8 = np.ones((3, 3), dtype=int)
 
@@ -143,8 +145,12 @@ def extract_prioritized_targets(
             relaxed_area = round(max(0.32, float(min_area_ha) * 0.25), 2)
             if max(comp_areas) >= relaxed_area:
                 local_min_ha = relaxed_area
-        if total_roi_ha < 250.0:
-            local_min_ha = min(local_min_ha, round(max(0.12, total_roi_ha * 0.0035), 2))
+        if ref_area_ha < 15.0:
+            local_min_ha = min(local_min_ha, round(max(0.02, ref_area_ha * 0.006), 3))
+        elif ref_area_ha < 60.0:
+            local_min_ha = min(local_min_ha, round(max(0.05, ref_area_ha * 0.004), 3))
+        elif ref_area_ha < 250.0:
+            local_min_ha = min(local_min_ha, round(max(0.12, ref_area_ha * 0.0035), 2))
 
         out_targets: List[Dict[str, Any]] = []
         for comp_id in range(1, n_comp + 1):

@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from pyproj import Transformer
 from scipy.ndimage import distance_transform_edt
-from shapely.geometry import shape
+from shapely.geometry import mapping as shapely_mapping, shape
 from shapely.ops import transform as shapely_transform
 
 from backend.config import (
@@ -67,7 +67,12 @@ from backend.core.prospectivity import (
     compute_subsurface_paleo_prospectivity,
     rasterize_sgc_spatial_fields,
 )
-from backend.core.report_generator import build_standalone_html_report
+from backend.core.report_generator import (
+    LAYER_REPORT_META,
+    build_faithful_report_map_jpeg_b64,
+    build_layer_legend_html,
+    build_standalone_html_report,
+)
 from backend.core.structural import (
     analyze_magnetometry_survey,
     compute_paleo_geomorphology,
@@ -499,11 +504,24 @@ def _prepare_custom_polygon(
     polygon_geojson: Optional[Dict[str, Any]],
 ) -> Optional[Tuple[List[float], float, int, np.ndarray, Dict[str, Any]]]:
     """
-    Calcula bbox con margen, área geodésica real en hectáreas (UTM), resolución de grilla adaptativa
-    y máscara booleana para evaluar exclusivamente el lote/finca del usuario.
+    Calcula bbox con margen ajustado al lote, área geodésica real en hectáreas (UTM), resolución de grilla
+    adaptativa y máscara booleana para evaluar exclusivamente el lote/finca del usuario.
     """
     geom = _extract_polygon_geometry(polygon_geojson)
-    if geom is None or geom.is_empty or geom.geom_type not in ("Polygon", "MultiPolygon"):
+    if geom is None or geom.is_empty:
+        return None
+    if not geom.is_valid:
+        try:
+            geom = geom.buffer(0)
+        except Exception:
+            pass
+    if geom.geom_type == "GeometryCollection":
+        from shapely.ops import unary_union
+        polys_coll = [g for g in geom.geoms if g.geom_type in ("Polygon", "MultiPolygon") and not g.is_empty]
+        if not polys_coll:
+            return None
+        geom = unary_union(polys_coll)
+    if geom.is_empty or geom.geom_type not in ("Polygon", "MultiPolygon"):
         return None
     min_lon, min_lat, max_lon, max_lat = geom.bounds
     if (max_lon - min_lon) < 1e-6 or (max_lat - min_lat) < 1e-6:
@@ -516,9 +534,9 @@ def _prepare_custom_polygon(
     geom_utm = shapely_transform(tf.transform, geom)
     area_ha = round(max(float(geom_utm.area) / 10000.0, 0.05), 2)
 
-    # Margen mínimo de contexto satelital (~4%, al menos ~0.004 grados) para cálculos de borde
-    pad_lon = max((max_lon - min_lon) * 0.06, 0.0025)
-    pad_lat = max((max_lat - min_lat) * 0.06, 0.0025)
+    # Margen proporcional ceñido (~5% del lote, mínimo ~20 m) para no diluir predios pequeños en un cuadrado gigante
+    pad_lon = max((max_lon - min_lon) * 0.05, 0.00018)
+    pad_lat = max((max_lat - min_lat) * 0.05, 0.00018)
     bbox = [
         round(min_lon - pad_lon, 6),
         round(min_lat - pad_lat, 6),
@@ -555,7 +573,7 @@ def _prepare_custom_polygon(
     roi_feature = {
         "type": "Feature",
         "properties": {"name": "Lote Personalizado", "area_ha": area_ha},
-        "geometry": polygon_geojson.get("geometry", polygon_geojson) if isinstance(polygon_geojson, dict) else {},
+        "geometry": shapely_mapping(geom),
     }
     return bbox, area_ha, grid_size, mask, roi_feature
 
@@ -828,6 +846,7 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
         clusters_meta=ml_summary.get("clusters", []),
         anm_vectors=anm_vectors,
         is_open_ocean=is_open_ocean,
+        domain_area_ha=roi_area_ha,
     )
 
     subsurface_01, integrated_all_01, subsurface_summary = compute_subsurface_paleo_prospectivity(
@@ -869,6 +888,7 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
             clusters_meta=ml_summary.get("clusters", []),
             anm_vectors=anm_vectors,
             is_open_ocean=False,
+            domain_area_ha=roi_area_ha,
         )
         for et in extra_targets:
             too_close = any(
@@ -954,6 +974,12 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
     fe_key = "fe3" if "fe3" in norm_indices else "s2_feox"
     sil_key = "silice" if "silice" in norm_indices else ("gossan" if "gossan" in norm_indices else "s2_gossan")
 
+    def _clip_poly_float(arr: np.ndarray, fill_val: float = float("nan")) -> np.ndarray:
+        return np.where(roi_polygon_mask, arr, fill_val) if roi_polygon_mask is not None else arr
+
+    def _clip_poly_int(arr: np.ndarray, fill_val: int = -1) -> np.ndarray:
+        return np.where(roi_polygon_mask, arr, fill_val) if roi_polygon_mask is not None else arr
+
     raster_overlays = {
         "paleo_subsurface": render_paleo_subsurface_plasma_png_b64(
             integrated_all_01,
@@ -976,36 +1002,47 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
             roi_polygon_mask=roi_polygon_mask,
         ),
         "alluvial_placer": render_alluvial_placer_png_b64(
-            cube["ALLUVIAL_POWER"], cube["TURBID_WATER"]
+            _clip_poly_float(cube["ALLUVIAL_POWER"]),
+            _clip_poly_float(cube["TURBID_WATER"], 0.0),
         ),
         "favorability": render_scalar_png_b64(
             favorability_01, cmap_name="turbo_alteration", alpha_valid=215, transparent_below=0.24
         ),
-        "ml_clusters": render_categorical_png_b64(cluster_labels, ml_summary.get("palette", {})),
-        "cosine_similarity": render_scalar_png_b64(sim_map, cmap_name="viridis", transparent_below=0.30),
-        "lineaments": render_scalar_png_b64(lineament_01, cmap_name="viridis", alpha_valid=195, transparent_below=0.22),
-        "idx_arcilla": render_scalar_png_b64(norm_indices[clay_key], cmap_name="turbo_alteration", transparent_below=0.25),
-        "idx_feox": render_scalar_png_b64(norm_indices[fe_key], cmap_name="inferno_gold", transparent_below=0.25),
+        "ml_clusters": render_categorical_png_b64(_clip_poly_int(cluster_labels, -1), ml_summary.get("palette", {})),
+        "cosine_similarity": render_scalar_png_b64(_clip_poly_float(sim_map), cmap_name="viridis", transparent_below=0.30),
+        "lineaments": render_scalar_png_b64(_clip_poly_float(lineament_01), cmap_name="viridis", alpha_valid=195, transparent_below=0.22),
+        "idx_arcilla": render_scalar_png_b64(_clip_poly_float(norm_indices[clay_key]), cmap_name="turbo_alteration", transparent_below=0.25),
+        "idx_feox": render_scalar_png_b64(_clip_poly_float(norm_indices[fe_key]), cmap_name="inferno_gold", transparent_below=0.25),
         "idx_silice_gossan": render_scalar_png_b64(
-            norm_indices.get(sil_key, norm_indices[fe_key]), cmap_name="viridis", transparent_below=0.25
+            _clip_poly_float(norm_indices.get(sil_key, norm_indices[fe_key])), cmap_name="viridis", transparent_below=0.25
         ),
-        "ndvi": render_scalar_png_b64(norm_indices["ndvi"], cmap_name="ndvi_green", alpha_valid=185),
+        "ndvi": render_scalar_png_b64(_clip_poly_float(norm_indices["ndvi"]), cmap_name="ndvi_green", alpha_valid=185),
         "rgb_mineralogico": render_rgb_composite_b64(
             np.nan_to_num(norm_indices.get(clay_key, cube["S2_B11"]), nan=0.05),
             np.nan_to_num(norm_indices.get(ser_key, cube["S2_B8A"]), nan=0.05),
             np.nan_to_num(norm_indices.get(fe_key, cube["S2_B4"]), nan=0.05),
+            roi_polygon_mask=roi_polygon_mask,
         ),
-        "rgb_geologia_12_11_2": render_rgb_composite_b64(cube["S2_B12"], cube["S2_B11"], cube["S2_B2"]),
-        "rgb_swir_12_8a_4": render_rgb_composite_b64(cube["S2_B12"], cube["S2_B8A"], cube["S2_B4"]),
-        "rgb_infrarrojo_843": render_rgb_composite_b64(cube["S2_B8"], cube["S2_B4"], cube["S2_B3"]),
+        "rgb_geologia_12_11_2": render_rgb_composite_b64(
+            cube["S2_B12"], cube["S2_B11"], cube["S2_B2"], roi_polygon_mask=roi_polygon_mask
+        ),
+        "rgb_swir_12_8a_4": render_rgb_composite_b64(
+            cube["S2_B12"], cube["S2_B8A"], cube["S2_B4"], roi_polygon_mask=roi_polygon_mask
+        ),
+        "rgb_infrarrojo_843": render_rgb_composite_b64(
+            cube["S2_B8"], cube["S2_B4"], cube["S2_B3"], roi_polygon_mask=roi_polygon_mask
+        ),
         "rgb_natural_432": (
             render_rgb_composite_b64(
                 cube["RGB_PREVIEW"][:, :, 0],
                 cube["RGB_PREVIEW"][:, :, 1],
                 cube["RGB_PREVIEW"][:, :, 2],
+                roi_polygon_mask=roi_polygon_mask,
             )
             if "RGB_PREVIEW" in cube
-            else render_rgb_composite_b64(cube["S2_B4"], cube["S2_B3"], cube["S2_B2"])
+            else render_rgb_composite_b64(
+                cube["S2_B4"], cube["S2_B3"], cube["S2_B2"], roi_polygon_mask=roi_polygon_mask
+            )
         ),
     }
 
@@ -1013,7 +1050,7 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
     for w_item in SPECTRAL_WAVELENGTHS_UM:
         bname = w_item["band"]
         if bname in cube:
-            spec_bands_grid[bname] = _downsample_grid(cube[bname], step=2)
+            spec_bands_grid[bname] = _downsample_grid(_clip_poly_float(cube[bname]), step=2)
 
     pixel_inspector = {
         "grid_size": h_px // 2,
@@ -1021,20 +1058,21 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
         "bands": spec_bands_grid,
         "prospectivity": _downsample_grid(prospectivity_01, step=2),
         "subsurface_prospectivity": _downsample_grid(integrated_all_01, step=2),
-        "hand_m": _downsample_grid(paleo_geo["hand_m"], step=2),
-        "jrc_occurrence": _downsample_grid(jrc_data["occurrence"], step=2) if jrc_data is not None else None,
-        "sar_moisture": _downsample_grid(sar_data["sar_moisture_01"], step=2) if sar_data is not None else None,
+        "hand_m": _downsample_grid(_clip_poly_float(paleo_geo["hand_m"]), step=2),
+        "jrc_occurrence": _downsample_grid(_clip_poly_float(jrc_data["occurrence"]), step=2) if jrc_data is not None else None,
+        "sar_moisture": _downsample_grid(_clip_poly_float(sar_data["sar_moisture_01"]), step=2) if sar_data is not None else None,
         "favorability": _downsample_grid(favorability_01, step=2),
-        "clay_index": _downsample_grid(norm_indices[clay_key], step=2),
-        "feox_index": _downsample_grid(norm_indices[fe_key], step=2),
-        "alluvial_power": _downsample_grid(cube["ALLUVIAL_POWER"], step=2),
-        "elevation_m": _downsample_grid(dem_arr, step=2),
-        "ndvi": _downsample_grid(raw_indices["ndvi"], step=2),
-        "cluster_id": cluster_labels[::2, ::2].tolist(),
+        "clay_index": _downsample_grid(_clip_poly_float(norm_indices[clay_key]), step=2),
+        "feox_index": _downsample_grid(_clip_poly_float(norm_indices[fe_key]), step=2),
+        "alluvial_power": _downsample_grid(_clip_poly_float(cube["ALLUVIAL_POWER"]), step=2),
+        "elevation_m": _downsample_grid(_clip_poly_float(dem_arr), step=2),
+        "ndvi": _downsample_grid(_clip_poly_float(raw_indices["ndvi"]), step=2),
+        "cluster_id": _clip_poly_int(cluster_labels, -1)[::2, ::2].tolist(),
     }
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    quad_key = f"{center_lat:.3f}_{center_lon:.3f}_{req.roi_size_km:.1f}km_{req.sensor_mode}_{req.deposit_model}"
+    poly_tag = "_poly" if is_custom_polygon else ""
+    quad_key = f"{center_lat:.3f}_{center_lon:.3f}_{eff_roi_size_km:.2f}km{poly_tag}_{req.sensor_mode}_{req.deposit_model}"
 
     cloud_sync = {"saved": False}
     if req.save_to_cloud:
@@ -1046,7 +1084,7 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
             "ml_method": req.ml_method,
             "center_lat": center_lat,
             "center_lon": center_lon,
-            "roi_size_km": float(req.roi_size_km),
+            "roi_size_km": float(eff_roi_size_km),
             "mpi_score": prosp_summary["mpi"],
             "favorability_mean": prosp_summary["favorability_mean"],
             "prospectivity_mean": prosp_summary["prospectivity_mean"],
@@ -1171,8 +1209,58 @@ async def api_gee_script(req: GEEScriptRequest) -> Dict[str, str]:
 
 @app.post("/api/report/html", response_class=HTMLResponse)
 async def api_report_html(analysis_data: Dict[str, Any]) -> HTMLResponse:
-    html = build_standalone_html_report(analysis_data)
-    return HTMLResponse(content=html)
+    html_doc = build_standalone_html_report(analysis_data)
+    return HTMLResponse(content=html_doc)
+
+
+@app.post("/api/report/render-map")
+async def api_report_render_map(payload: Dict[str, Any]) -> Dict[str, Any]:
+    overlay_key = str((payload or {}).get("overlay_key") or "paleo_subsurface")
+    basemap_key = str((payload or {}).get("basemap_key") or "google_sat")
+    opacity = float((payload or {}).get("opacity") if (payload or {}).get("opacity") is not None else 0.84)
+    show_labels = bool((payload or {}).get("show_labels", True))
+    show_anm = bool((payload or {}).get("show_anm", True))
+    show_fallas = bool((payload or {}).get("show_fallas", True))
+    show_runap = bool((payload or {}).get("show_runap", True))
+    show_targets = bool((payload or {}).get("show_targets", True))
+
+    overlay_uri = (payload or {}).get("overlay_uri")
+    rgb_fallback_uri = (payload or {}).get("rgb_fallback_uri")
+    ro_subset: Dict[str, Any] = {}
+    if overlay_uri:
+        ro_subset[overlay_key] = overlay_uri
+    if rgb_fallback_uri:
+        ro_subset["rgb_natural_432"] = rgb_fallback_uri
+
+    mini_analysis = {
+        "metadata": (payload or {}).get("metadata") or {},
+        "targets": (payload or {}).get("targets") or [],
+        "targets_geojson": (payload or {}).get("targets_geojson") or {},
+        "vector_layers": (payload or {}).get("vector_layers") or {},
+        "raster_overlays": ro_subset,
+    }
+    map_uri = build_faithful_report_map_jpeg_b64(
+        mini_analysis,
+        overlay_key=overlay_key,
+        basemap_key=basemap_key,
+        opacity=opacity,
+        show_labels=show_labels,
+        show_anm=show_anm,
+        show_fallas=show_fallas,
+        show_runap=show_runap,
+        show_targets=show_targets,
+    )
+    meta_cfg = LAYER_REPORT_META.get(overlay_key) or {
+        "title": "Mapa Satelital GeoAuV2",
+        "caption": "Vista sincronizada desde el visor cartográfico del aplicativo.",
+    }
+    caption_html = f"<strong>{meta_cfg['title']}:</strong> {meta_cfg['caption']}"
+    return {
+        "map_jpeg_uri": map_uri,
+        "layer_title": meta_cfg["title"],
+        "caption_html": caption_html,
+        "legend_html": build_layer_legend_html(overlay_key),
+    }
 
 
 @app.get("/api/runs")

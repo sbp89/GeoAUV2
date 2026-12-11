@@ -9,7 +9,7 @@ from pyproj import Transformer
 
 def point_to_bbox(lat: float, lon: float, size_km: float = 4.0) -> List[float]:
     """Convierte un punto central (lat, lon) y lado en km a [min_lon, min_lat, max_lon, max_lat]."""
-    half_km = max(float(size_km), 0.2) / 2.0
+    half_km = max(float(size_km), 0.1) / 2.0
     d_lat = half_km / 111.32
     cos_lat = max(math.cos(math.radians(lat)), 0.05)
     d_lon = half_km / (111.32 * cos_lat)

@@ -38,7 +38,7 @@ class AnalysisRequest(BaseModel):
     lat: float = Field(default=7.0792, ge=-90.0, le=90.0)
     lon: float = Field(default=-74.6988, ge=-180.0, le=180.0)
     bbox: Optional[List[float]] = None
-    roi_size_km: float = Field(default=4.0, ge=0.5, le=25.0)
+    roi_size_km: float = Field(default=4.0, ge=0.1, le=25.0)
 
     # Paso 1: Configuración Multisensor y Máscaras
     sensor_mode: str = Field(default="multisensor")  # multisensor | sentinel2 | aster

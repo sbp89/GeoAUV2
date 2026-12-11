@@ -538,6 +538,7 @@ function bindUIEvents() {
   // Selectores Simples en Panel Derecho sincronizados con Controles Técnicos
   document.getElementById("selSimpleRoiKm")?.addEventListener("change", (e) => {
     document.getElementById("inpRoiKm").value = e.target.value;
+    syncSimpleSelectorsFromTechnical();
   });
   document.getElementById("inpRoiKm")?.addEventListener("change", () => syncSimpleSelectorsFromTechnical());
 
@@ -552,6 +553,30 @@ function bindUIEvents() {
   });
 
   document.getElementById("btnSimpleRun")?.addEventListener("click", async () => {
+    if (state.isDrawingPoly) {
+      if (state.polyDrawPts.length >= 3) {
+        finishPolygonDrawMode();
+      } else {
+        showToast("Marque al menos 3 puntos en el mapa para cerrar su lote.");
+      }
+      return;
+    }
+
+    if (state.areaMode === "polygon") {
+      if (state.customPolygonGeoJson) {
+        if (window.innerWidth <= 960) switchMobileView("map");
+        runPipeline("Mi Lote / Finca");
+        return;
+      }
+      const ptsRaw = (document.getElementById("inpPolyCoords")?.value || "").trim();
+      if (ptsRaw) {
+        await buildAndRunPolygonFromText(ptsRaw);
+        return;
+      }
+      showToast("Dibuje su lote en el mapa, ingrese al menos 3 puntos o suba un archivo .KML/.GeoJSON/.CSV.");
+      return;
+    }
+
     const qVal = (document.getElementById("inpSimpleSearch")?.value || "").trim();
     if (qVal) {
       const parsed = await resolveCoordinateQueryAsync(qVal);
@@ -650,6 +675,8 @@ function bindUIEvents() {
   document.getElementById("presetSelect").addEventListener("change", (e) => {
     const p = (state.catalog?.presets || []).find((x) => x.id === e.target.value);
     if (!p) return;
+    clearCustomPolygon();
+    setSimpleAreaMode("square");
     document.getElementById("inpLat").value = p.lat;
     document.getElementById("inpLon").value = p.lon;
     document.getElementById("inpRoiKm").value = p.roi_size_km;
@@ -718,15 +745,43 @@ function bindUIEvents() {
 
   document.getElementById("selIndexInspect").addEventListener("change", renderSelectedIndexStats);
   document.getElementById("btnRunPipeline").addEventListener("click", () => {
+    if (state.isDrawingPoly) {
+      if (state.polyDrawPts.length >= 3) {
+        finishPolygonDrawMode();
+      } else {
+        showToast("Marque al menos 3 puntos en el mapa para cerrar su lote.");
+      }
+      return;
+    }
     if (window.innerWidth <= 960) switchMobileView("map");
-    runPipeline();
+    if (state.areaMode === "polygon" && state.customPolygonGeoJson) {
+      runPipeline("Mi Lote / Finca");
+    } else {
+      runPipeline();
+    }
   });
 
-  // Atajos de Teclado: Ctrl+R (Analizar), Espacio (Ver Roca Base), Escape (Cerrar Modales)
+  // Atajos de Teclado: Ctrl+R (Analizar), Enter (Cerrar Polígono), Espacio (Ver Roca Base), Escape (Cerrar Modales)
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r") {
       e.preventDefault();
-      runPipeline();
+      if (state.isDrawingPoly && state.polyDrawPts.length >= 3) {
+        finishPolygonDrawMode();
+      } else if (state.areaMode === "polygon" && state.customPolygonGeoJson) {
+        runPipeline("Mi Lote / Finca");
+      } else {
+        runPipeline();
+      }
+      return;
+    }
+    const tag = (document.activeElement?.tagName || "").toUpperCase();
+    const authLocked = !document.getElementById("authLoginOverlay")?.classList.contains("hidden");
+    const anyModalOpen = ["methodologyModal", "guideModal", "cloudModal", "usersModal"].some(
+      (mid) => !document.getElementById(mid)?.classList.contains("hidden")
+    );
+    if (!authLocked && !anyModalOpen && state.isDrawingPoly && e.key === "Enter" && !["INPUT", "TEXTAREA"].includes(tag)) {
+      e.preventDefault();
+      finishPolygonDrawMode();
       return;
     }
     if (e.key === "Escape") {
@@ -744,11 +799,6 @@ function bindUIEvents() {
       }
       return;
     }
-    const tag = (document.activeElement?.tagName || "").toUpperCase();
-    const authLocked = !document.getElementById("authLoginOverlay")?.classList.contains("hidden");
-    const anyModalOpen = ["methodologyModal", "guideModal", "cloudModal", "usersModal"].some(
-      (mid) => !document.getElementById(mid)?.classList.contains("hidden")
-    );
     if (!authLocked && e.code === "Space" && !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(tag) && !anyModalOpen) {
       e.preventDefault();
       startPeekBase();
@@ -956,6 +1006,26 @@ function bindUIEvents() {
   bindMapContextMenuEvents();
 }
 
+function formatRoiSizeLabel(kmVal) {
+  const num = Number(kmVal);
+  if (!Number.isFinite(num) || num <= 0) return "4×4 km";
+  if (num < 1) {
+    const m = Math.round(num * 1000);
+    return `${m}×${m} m`;
+  }
+  const clean = Number.isInteger(num) ? String(num) : String(Number(num.toFixed(2)));
+  return `${clean}×${clean} km`;
+}
+
+function formatHaLabel(haVal) {
+  const num = Number(haVal);
+  if (!Number.isFinite(num) || num <= 0) return "Lote";
+  if (num < 1) {
+    return `${num.toFixed(2)} ha (${Math.round(num * 10000).toLocaleString("es-CO")} m²)`;
+  }
+  return `${num.toFixed(1)} ha`;
+}
+
 function setSimpleAreaMode(mode) {
   state.areaMode = mode === "polygon" ? "polygon" : "square";
   const isPoly = state.areaMode === "polygon";
@@ -963,9 +1033,15 @@ function setSimpleAreaMode(mode) {
   document.getElementById("btnAreaPolygon")?.classList.toggle("active", isPoly);
   document.getElementById("areaSquareControls")?.classList.toggle("hidden", isPoly);
   document.getElementById("areaPolygonControls")?.classList.toggle("hidden", !isPoly);
-  if (!isPoly) {
+  if (isPoly) {
+    document.querySelectorAll("#mobileSizePills .msp-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.msize === "polygon");
+    });
+  } else {
+    document.getElementById("polyCoordsPanel")?.classList.add("hidden");
     cancelPolygonDrawMode();
     clearCustomPolygon();
+    syncSimpleSelectorsFromTechnical();
   }
 }
 
@@ -988,6 +1064,26 @@ function computePolygonAreaHa(latLngs) {
   return Math.max(0.05, Math.abs(areaM2) * 0.5 / 10000);
 }
 
+function computeGeoJsonFeatureAreaHa(geojsonObj) {
+  if (!geojsonObj || typeof geojsonObj !== "object") return 0;
+  if (geojsonObj.type === "FeatureCollection") {
+    return (geojsonObj.features || []).reduce((acc, f) => acc + computeGeoJsonFeatureAreaHa(f), 0);
+  }
+  const geom = geojsonObj.type === "Feature" ? geojsonObj.geometry : geojsonObj;
+  if (!geom || !geom.coordinates) return 0;
+  if (geom.type === "Polygon") {
+    const ring = (geom.coordinates[0] || []).map((pt) => [pt[1], pt[0]]);
+    return computePolygonAreaHa(ring);
+  }
+  if (geom.type === "MultiPolygon") {
+    return (geom.coordinates || []).reduce((acc, polyCoords) => {
+      const ring = (polyCoords?.[0] || []).map((pt) => [pt[1], pt[0]]);
+      return acc + computePolygonAreaHa(ring);
+    }, 0);
+  }
+  return 0;
+}
+
 function applyCustomPolygon(geojsonFeature, label = "Lote Personalizado") {
   state.customPolygonGeoJson = geojsonFeature;
   if (customPolyLayer) {
@@ -995,7 +1091,7 @@ function applyCustomPolygon(geojsonFeature, label = "Lote Personalizado") {
     customPolyLayer = null;
   }
   customPolyLayer = L.geoJSON(geojsonFeature, {
-    style: { color: "#10b981", weight: 2.5, fillColor: "#10b981", fillOpacity: 0.12, dashArray: "5,4" },
+    style: { color: "#10b981", weight: 2.5, fillColor: "#10b981", fillOpacity: 0.14, dashArray: "5,4" },
   }).addTo(map);
   attachContextMenuToLayer(customPolyLayer, { kind: "lot", label: `🏡 ${label}` });
   const b = customPolyLayer.getBounds();
@@ -1005,13 +1101,15 @@ function applyCustomPolygon(geojsonFeature, label = "Lote Personalizado") {
     document.getElementById("inpLat").value = ctr.lat.toFixed(5);
     document.getElementById("inpLon").value = ctr.lng.toFixed(5);
     updateDmsTelemetry();
+    const hint = document.getElementById("simpleCoordsHint");
+    if (hint) {
+      hint.textContent = `Centro lote: ${ctr.lat.toFixed(4)}, ${ctr.lng.toFixed(4)}`;
+    }
   }
-  const ring = (geojsonFeature.geometry?.coordinates?.[0] || geojsonFeature.coordinates?.[0] || [])
-    .map((pt) => [pt[1], pt[0]]);
-  const estHa = computePolygonAreaHa(ring);
+  const estHa = computeGeoJsonFeatureAreaHa(geojsonFeature);
   const chip = document.getElementById("polyStatusChip");
   if (chip) {
-    chip.textContent = `✅ ${label} (~${estHa.toFixed(1)} ha)`;
+    chip.textContent = `✅ ${label} (~${formatHaLabel(estHa)})`;
     chip.classList.add("ready");
   }
   document.getElementById("btnClearPoly")?.classList.remove("hidden");
@@ -1032,6 +1130,57 @@ function clearCustomPolygon() {
   document.getElementById("btnClearPoly")?.classList.add("hidden");
 }
 
+function renderPolyDrawPreview() {
+  polyDrawLayerGroup.clearLayers();
+  state.polyDrawPts.forEach((pt, idx) => {
+    L.circleMarker(pt, {
+      radius: 5,
+      color: "#fde047",
+      weight: 2,
+      fillColor: "#10b981",
+      fillOpacity: 1,
+      interactive: false,
+    })
+      .bindTooltip(`V${idx + 1}`, { direction: "top" })
+      .addTo(polyDrawLayerGroup);
+  });
+  if (state.polyDrawPts.length >= 2) {
+    L.polyline(state.polyDrawPts, {
+      color: "#10b981",
+      weight: 2.5,
+      dashArray: "5,4",
+      interactive: false,
+    }).addTo(polyDrawLayerGroup);
+  }
+  if (state.polyDrawPts.length >= 3) {
+    const closed = [...state.polyDrawPts, state.polyDrawPts[0]];
+    L.polygon(closed, {
+      color: "#10b981",
+      weight: 1.8,
+      fillColor: "#10b981",
+      fillOpacity: 0.16,
+      interactive: false,
+    }).addTo(polyDrawLayerGroup);
+  }
+  const cntEl = document.getElementById("polyVertCount");
+  if (cntEl) cntEl.textContent = String(state.polyDrawPts.length);
+  const areaEl = document.getElementById("polyDrawAreaLive");
+  if (areaEl) {
+    if (state.polyDrawPts.length >= 3) {
+      const ha = computePolygonAreaHa(state.polyDrawPts);
+      areaEl.textContent = ` · ~${formatHaLabel(ha)}`;
+    } else {
+      areaEl.textContent = "";
+    }
+  }
+}
+
+function undoPolyDrawVertex() {
+  if (!state.isDrawingPoly || state.polyDrawPts.length === 0) return;
+  state.polyDrawPts.pop();
+  renderPolyDrawPreview();
+}
+
 function startPolygonDrawMode() {
   if (state.measureMode) clearDistanceMeasurement();
   state.sampleCaptureMode = false;
@@ -1039,10 +1188,18 @@ function startPolygonDrawMode() {
   state.polyDrawPts = [];
   polyDrawLayerGroup.clearLayers();
   setSimpleAreaMode("polygon");
+  document.getElementById("polyCoordsPanel")?.classList.add("hidden");
   document.getElementById("polyVertCount").textContent = "0";
+  const areaEl = document.getElementById("polyDrawAreaLive");
+  if (areaEl) areaEl.textContent = "";
   document.getElementById("polyDrawBanner")?.classList.remove("hidden");
   document.getElementById("btnSimpleDrawPoly")?.classList.add("active");
-  document.getElementById("map")?.classList.add("measuring-cursor");
+  const mapEl = document.getElementById("map");
+  mapEl?.classList.add("measuring-cursor");
+  mapEl?.classList.add("poly-drawing-active");
+  if (isMobileViewport() && state.mobileView !== "map") {
+    switchMobileView("map");
+  }
   showToast("Haga clic en el mapa para trazar los vértices de su lote (mínimo 3 puntos).");
 }
 
@@ -1052,8 +1209,10 @@ function cancelPolygonDrawMode() {
   polyDrawLayerGroup.clearLayers();
   document.getElementById("polyDrawBanner")?.classList.add("hidden");
   document.getElementById("btnSimpleDrawPoly")?.classList.remove("active");
+  const mapEl = document.getElementById("map");
+  mapEl?.classList.remove("poly-drawing-active");
   if (!state.measureMode) {
-    document.getElementById("map")?.classList.remove("measuring-cursor");
+    mapEl?.classList.remove("measuring-cursor");
   }
 }
 
@@ -1074,10 +1233,72 @@ function finishPolygonDrawMode() {
   runPipeline("Mi Lote / Finca");
 }
 
+async function parseVertexLinesToPolygonFeature(rawText, label = "Lote por Puntos") {
+  const lines = String(rawText || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#") && !l.startsWith("//"));
+
+  const pts = [];
+  for (const line of lines) {
+    let coord = await resolveCoordinateQueryAsync(line);
+    if (!coord) {
+      let stripped = line.replace(
+        /^(?:(?:v[eé]rtice|punto|pt|estaci[oó]n|mojon|moj[oó]n|v|p)\s*#?\s*\d*|\d{1,3}\s*[\)\.])\s*[:;,\-]?\s*/i,
+        ""
+      ).trim();
+      if (stripped && stripped !== line) {
+        coord = await resolveCoordinateQueryAsync(stripped);
+      }
+      if (!coord) {
+        const csvCols = line.split(/[,\t;]+/).map((c) => c.trim()).filter(Boolean);
+        if (csvCols.length >= 3 && Number.isNaN(Number(csvCols[0].replace(",", ".")))) {
+          coord = await resolveCoordinateQueryAsync(csvCols.slice(1).join(", "));
+        }
+      }
+    }
+    if (coord && Number.isFinite(coord.lat) && Number.isFinite(coord.lon)) {
+      const pair = [Number(coord.lon.toFixed(6)), Number(coord.lat.toFixed(6))];
+      const prev = pts[pts.length - 1];
+      if (!prev || Math.abs(prev[0] - pair[0]) > 1e-6 || Math.abs(prev[1] - pair[1]) > 1e-6) {
+        pts.push(pair);
+      }
+    }
+  }
+
+  if (pts.length > 2) {
+    const f = pts[0];
+    const l = pts[pts.length - 1];
+    if (Math.abs(f[0] - l[0]) < 1e-6 && Math.abs(f[1] - l[1]) < 1e-6) {
+      pts.pop();
+    }
+  }
+  if (pts.length < 3) return null;
+  pts.push([...pts[0]]);
+  return {
+    type: "Feature",
+    properties: { name: label },
+    geometry: { type: "Polygon", coordinates: [pts] },
+  };
+}
+
+async function buildAndRunPolygonFromText(rawText) {
+  const feat = await parseVertexLinesToPolygonFeature(rawText, "Lote por Puntos");
+  if (!feat) {
+    showToast("Ingrese al menos 3 coordenadas válidas (una por línea) para formar el polígono.");
+    return false;
+  }
+  document.getElementById("polyCoordsPanel")?.classList.add("hidden");
+  applyCustomPolygon(feat, "Lote por Puntos");
+  if (window.innerWidth <= 960) switchMobileView("map");
+  runPipeline("Mi Lote / Finca");
+  return true;
+}
+
 function parseKmlPolygonText(xmlText) {
   const doc = new DOMParser().parseFromString(xmlText, "text/xml");
-  const coordNodes = doc.querySelectorAll("Polygon coordinates, coordinates");
-  for (const node of coordNodes) {
+  const polyNodes = doc.querySelectorAll("Polygon coordinates, LinearRing coordinates, LineString coordinates");
+  for (const node of polyNodes) {
     const raw = (node.textContent || "").trim();
     const pts = raw
       .split(/\s+/)
@@ -1091,6 +1312,57 @@ function parseKmlPolygonText(xmlText) {
       return { type: "Feature", properties: { name: "Lote KML" }, geometry: { type: "Polygon", coordinates: [pts] } };
     }
   }
+  // Respaldo: múltiples Placemarks Point formando el perímetro del lote
+  const pointCoords = [];
+  doc.querySelectorAll("Point coordinates, coordinates").forEach((node) => {
+    const raw = (node.textContent || "").trim();
+    const parts = raw.split(/\s+/);
+    parts.forEach((tok) => {
+      const a = tok.split(",").map(Number);
+      if (a.length >= 2 && Number.isFinite(a[0]) && Number.isFinite(a[1])) {
+        pointCoords.push([a[0], a[1]]);
+      }
+    });
+  });
+  if (pointCoords.length >= 3) {
+    const first = pointCoords[0];
+    const last = pointCoords[pointCoords.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) pointCoords.push([...first]);
+    return { type: "Feature", properties: { name: "Lote KML (Puntos)" }, geometry: { type: "Polygon", coordinates: [pointCoords] } };
+  }
+  return null;
+}
+
+function parseGeoJsonToPolygonFeature(js) {
+  if (!js || typeof js !== "object") return null;
+  if (js.type === "FeatureCollection") {
+    const feats = js.features || [];
+    const polyFeat = feats.find((f) => /Polygon/i.test(f.geometry?.type || ""));
+    if (polyFeat) return polyFeat;
+    const lineFeat = feats.find((f) => f.geometry?.type === "LineString" && (f.geometry.coordinates || []).length >= 3);
+    if (lineFeat) {
+      const pts = lineFeat.geometry.coordinates.map((c) => [c[0], c[1]]);
+      if (pts[0][0] !== pts[pts.length - 1][0] || pts[0][1] !== pts[pts.length - 1][1]) pts.push([...pts[0]]);
+      return { type: "Feature", properties: lineFeat.properties || {}, geometry: { type: "Polygon", coordinates: [pts] } };
+    }
+    const ptFeats = feats.filter((f) => f.geometry?.type === "Point" && (f.geometry.coordinates || []).length >= 2);
+    if (ptFeats.length >= 3) {
+      const pts = ptFeats.map((f) => [f.geometry.coordinates[0], f.geometry.coordinates[1]]);
+      pts.push([...pts[0]]);
+      return { type: "Feature", properties: { name: "Lote GeoJSON (Puntos)" }, geometry: { type: "Polygon", coordinates: [pts] } };
+    }
+    return null;
+  }
+  if (js.type === "Feature") {
+    if (/Polygon/i.test(js.geometry?.type || "")) return js;
+    if (js.geometry?.type === "LineString" && (js.geometry.coordinates || []).length >= 3) {
+      const pts = js.geometry.coordinates.map((c) => [c[0], c[1]]);
+      if (pts[0][0] !== pts[pts.length - 1][0] || pts[0][1] !== pts[pts.length - 1][1]) pts.push([...pts[0]]);
+      return { type: "Feature", properties: js.properties || {}, geometry: { type: "Polygon", coordinates: [pts] } };
+    }
+    return null;
+  }
+  if (/Polygon/i.test(js.type || "")) return { type: "Feature", properties: {}, geometry: js };
   return null;
 }
 
@@ -1121,11 +1393,27 @@ function bindCleanSimpleUIEvents(bindPeekButton) {
     if (state.isDrawingPoly) cancelPolygonDrawMode();
     else startPolygonDrawMode();
   });
+  document.getElementById("btnPolyUndo")?.addEventListener("click", undoPolyDrawVertex);
   document.getElementById("btnPolyFinish")?.addEventListener("click", finishPolygonDrawMode);
   document.getElementById("btnPolyCancel")?.addEventListener("click", cancelPolygonDrawMode);
   document.getElementById("btnClearPoly")?.addEventListener("click", clearCustomPolygon);
 
-  // Subida .KML / .GeoJSON
+  document.getElementById("btnTogglePolyCoords")?.addEventListener("click", () => {
+    setSimpleAreaMode("polygon");
+    const panel = document.getElementById("polyCoordsPanel");
+    if (panel) {
+      panel.classList.toggle("hidden");
+      if (!panel.classList.contains("hidden")) {
+        document.getElementById("inpPolyCoords")?.focus();
+      }
+    }
+  });
+  document.getElementById("btnBuildPolyFromCoords")?.addEventListener("click", async () => {
+    const raw = document.getElementById("inpPolyCoords")?.value || "";
+    await buildAndRunPolygonFromText(raw);
+  });
+
+  // Subida .KML / .GeoJSON / .CSV (Puntos)
   document.getElementById("btnUploadPoly")?.addEventListener("click", () => {
     document.getElementById("inpPolyFile")?.click();
   });
@@ -1134,17 +1422,23 @@ function bindCleanSimpleUIEvents(bindPeekButton) {
     if (!file) return;
     try {
       const txt = await file.text();
+      const lower = file.name.toLowerCase();
       let feat = null;
-      if (file.name.toLowerCase().endsWith(".kml") || txt.trim().startsWith("<")) {
+      if (lower.endsWith(".kml") || txt.trim().startsWith("<")) {
         feat = parseKmlPolygonText(txt);
+      } else if (lower.endsWith(".csv") || lower.endsWith(".txt")) {
+        feat = await parseVertexLinesToPolygonFeature(txt, file.name.slice(0, 22));
       } else {
-        const js = JSON.parse(txt);
-        if (js.type === "FeatureCollection") feat = js.features?.find((f) => /Polygon/i.test(f.geometry?.type || ""));
-        else if (js.type === "Feature") feat = js;
-        else if (/Polygon/i.test(js.type || "")) feat = { type: "Feature", properties: {}, geometry: js };
+        try {
+          const js = JSON.parse(txt);
+          feat = parseGeoJsonToPolygonFeature(js);
+        } catch (_) {
+          feat = await parseVertexLinesToPolygonFeature(txt, file.name.slice(0, 22));
+        }
       }
-      if (!feat) throw new Error("No se encontró un polígono válido en el archivo.");
+      if (!feat) throw new Error("No se encontró un polígono válido o mínimo 3 vértices en el archivo.");
       applyCustomPolygon(feat, file.name.slice(0, 22));
+      if (window.innerWidth <= 960) switchMobileView("map");
       runPipeline(`Lote: ${file.name.replace(/\.[^.]+$/, "")}`);
     } catch (err) {
       showToast("Error leyendo polígono: " + err.message);
@@ -1510,17 +1804,24 @@ function syncSimpleSelectorsFromTechnical() {
   const roiInp = document.getElementById("inpRoiKm");
   const roiSel = document.getElementById("selSimpleRoiKm");
   if (roiInp && roiSel) {
-    const valStr = String(Number(roiInp.value) || 4);
-    const hasOpt = Array.from(roiSel.options).some((o) => o.value === valStr);
-    if (!hasOpt) {
+    const valNum = Number(roiInp.value) || 4;
+    const matchOpt = Array.from(roiSel.options).find((o) => Math.abs(Number(o.value) - valNum) < 1e-4);
+    if (matchOpt) {
+      roiSel.value = matchOpt.value;
+    } else {
       const opt = document.createElement("option");
+      const valStr = String(valNum);
       opt.value = valStr;
-      opt.textContent = `${valStr} × ${valStr} km`;
+      opt.textContent = formatRoiSizeLabel(valNum);
       roiSel.appendChild(opt);
+      roiSel.value = valStr;
     }
-    roiSel.value = valStr;
     document.querySelectorAll("#mobileSizePills .msp-btn").forEach((b) => {
-      b.classList.toggle("active", state.areaMode !== "polygon" && b.dataset.msize === valStr);
+      if (state.areaMode === "polygon") {
+        b.classList.toggle("active", b.dataset.msize === "polygon");
+      } else {
+        b.classList.toggle("active", b.dataset.msize !== "polygon" && Math.abs(Number(b.dataset.msize) - valNum) < 1e-4);
+      }
     });
   }
 
@@ -2192,8 +2493,8 @@ function renderAllAnalysisViews(data) {
 
   // 2. Drawer Derecho: Resumen Ejecutivo Hero + Radar 4 Pilares + Corte A–B
   const areaLabel = data.metadata.is_custom_polygon
-    ? `Lote (${data.metadata.roi_area_ha} ha)`
-    : `${data.metadata.roi_size_km}×${data.metadata.roi_size_km} km (${data.metadata.roi_area_ha || ""} ha)`;
+    ? `Lote (${formatHaLabel(data.metadata.roi_area_ha)})`
+    : `${formatRoiSizeLabel(data.metadata.roi_size_km)} (${data.metadata.roi_area_ha || ""} ha)`;
   document.getElementById("execZoneSubtitle").textContent = `${data.metadata.roi_name} · ${areaLabel}`;
   const mSearchLbl = document.getElementById("mobileSearchLabel");
   if (mSearchLbl && data.metadata) {
@@ -2924,6 +3225,10 @@ function renderMapLayers(data) {
 
   if (roiLayer) map.removeLayer(roiLayer);
   if (data.metadata.is_custom_polygon && data.metadata.roi_geojson) {
+    if (customPolyLayer) {
+      map.removeLayer(customPolyLayer);
+      customPolyLayer = null;
+    }
     roiLayer = L.geoJSON(data.metadata.roi_geojson, {
       style: { color: "#10b981", weight: 2.8, fillOpacity: 0.03, dashArray: "6,4" },
       interactive: false,
@@ -2945,9 +3250,13 @@ function renderMapLayers(data) {
     weight: 1.5,
     fillColor: "#0b0f17",
     fillOpacity: 0.8,
-  }).bindTooltip("Centro del Cuadrante").addTo(map);
+  }).bindTooltip(data.metadata.is_custom_polygon ? "Centro del Lote" : "Centro del Cuadrante").addTo(map);
 
-  map.fitBounds(bounds, { padding: [32, 32] });
+  const fitTargetBounds =
+    data.metadata.is_custom_polygon && roiLayer && typeof roiLayer.getBounds === "function" && roiLayer.getBounds().isValid()
+      ? roiLayer.getBounds()
+      : bounds;
+  map.fitBounds(fitTargetBounds, { padding: [36, 36] });
   updateActiveRasterOverlay();
   updateLegendForLayer(document.getElementById("selRasterLayer").value);
 
@@ -3563,6 +3872,12 @@ function onMapClick(e) {
 
   if (isMobileViewport() && inspectPixelAtLatLng(lat, lng)) {
     document.getElementById("simpleHoverBar")?.classList.add("mobile-tap-open");
+    return;
+  }
+
+  if (state.areaMode === "polygon" && state.customPolygonGeoJson) {
+    inspectPixelAtLatLng(lat, lng);
+    showToast("Modo Lote activo: usando el polígono actual (use 'Cuadrante' o dibuje un nuevo lote para mover).");
     return;
   }
 
@@ -4570,17 +4885,79 @@ function bindPeekButton(btn) {
   btn.addEventListener("touchcancel", () => stopPeekBase());
 }
 
-function openPrintableReport() {
-  const rawHtml = state.analysis?.standalone_report_html;
+async function openPrintableReport() {
+  const analysis = state.analysis;
+  const rawHtml = analysis?.standalone_report_html;
   if (!rawHtml) {
     showToast("Primero ejecute un estudio de zona para generar el informe PDF con mapa.");
     return false;
   }
 
+  let finalHtml = rawHtml;
+  const overlayKey = document.getElementById("selRasterLayer")?.value || "paleo_subsurface";
+  const basemapKey = document.getElementById("selBaseMap")?.value || (typeof activeBaseKey === "string" ? activeBaseKey : "google_sat");
+  const opacity = Number(document.getElementById("rngOpacity")?.value ?? 84) / 100;
+  const showLabels = Boolean(state.labelsVisible);
+  const showAnm = Boolean(document.getElementById("chkVecAnm")?.checked ?? true);
+  const showFallas = Boolean(document.getElementById("chkVecFallas")?.checked ?? true);
+  const showRunap = Boolean(document.getElementById("chkSimpleRunap")?.checked ?? true);
+  const showTargets = Boolean(document.getElementById("chkVecTargets")?.checked ?? true);
+
+  const isDefaultView =
+    overlayKey === "paleo_subsurface" &&
+    ["google_sat", "google_hybrid", ""].includes(basemapKey) &&
+    Math.abs(opacity - 0.84) < 0.06 &&
+    showLabels &&
+    showAnm &&
+    showFallas &&
+    showRunap &&
+    showTargets;
+
+  if (!isDefaultView) {
+    showToast("Sincronizando mapa HD del informe con su vista actual...");
+    try {
+      const resp = await fetch("/api/report/render-map", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          metadata: analysis.metadata,
+          targets: analysis.targets || [],
+          targets_geojson: analysis.targets_geojson || {},
+          vector_layers: analysis.vector_layers || {},
+          overlay_uri: overlayKey !== "none" ? (analysis.raster_overlays?.[overlayKey] || null) : null,
+          rgb_fallback_uri: analysis.raster_overlays?.rgb_natural_432 || null,
+          overlay_key: overlayKey,
+          basemap_key: basemapKey,
+          opacity,
+          show_labels: showLabels,
+          show_anm: showAnm,
+          show_fallas: showFallas,
+          show_runap: showRunap,
+          show_targets: showTargets,
+        }),
+      });
+      if (resp.ok) {
+        const rendered = await resp.json();
+        const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+        const imgEl = doc.getElementById("reportMainMapImg");
+        const capEl = doc.getElementById("reportMainMapCap");
+        const legEl = doc.getElementById("reportMainMapLegend");
+        if (imgEl && rendered.map_jpeg_uri) imgEl.setAttribute("src", rendered.map_jpeg_uri);
+        if (capEl && rendered.caption_html) capEl.innerHTML = rendered.caption_html;
+        if (legEl && rendered.legend_html) legEl.innerHTML = rendered.legend_html;
+        finalHtml = "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+      }
+    } catch (err) {
+      console.warn("No se pudo re-renderizar vista personalizada del mapa:", err);
+    }
+  }
+
+  state.latestSyncedReportHtml = finalHtml;
+
   const modal = document.getElementById("reportPreviewModal");
   const frame = document.getElementById("reportPreviewFrame");
   if (modal && frame) {
-    const embeddedHtml = rawHtml.replace(
+    const embeddedHtml = finalHtml.replace(
       "</head>",
       "<style>.no-print.action-bar{display:none!important;}</style></head>"
     );
@@ -4589,27 +4966,14 @@ function openPrintableReport() {
     return true;
   }
 
-  const nameSlug = String(state.analysis?.metadata?.roi_name || "GeoAuV2").replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 42);
-  downloadTextFile(rawHtml, `Informe_GeoAuV2_${nameSlug}.html`, "text/html;charset=utf-8");
+  const nameSlug = String(analysis?.metadata?.roi_name || "GeoAuV2").replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 42);
+  downloadTextFile(finalHtml, `Informe_GeoAuV2_${nameSlug}.html`, "text/html;charset=utf-8");
   return true;
 }
 
 function addPolyDrawVertex(lat, lng) {
   state.polyDrawPts.push([lat, lng]);
-  polyDrawLayerGroup.clearLayers();
-  state.polyDrawPts.forEach((pt, idx) => {
-    L.circleMarker(pt, { radius: 5, color: "#fde047", weight: 2, fillColor: "#10b981", fillOpacity: 1 })
-      .bindTooltip(`V${idx + 1}`, { direction: "top" })
-      .addTo(polyDrawLayerGroup);
-  });
-  if (state.polyDrawPts.length >= 2) {
-    L.polyline(state.polyDrawPts, { color: "#10b981", weight: 2.5, dashArray: "5,4" }).addTo(polyDrawLayerGroup);
-  }
-  if (state.polyDrawPts.length >= 3) {
-    L.polygon(state.polyDrawPts, { color: "#10b981", weight: 1.5, fillColor: "#10b981", fillOpacity: 0.14 }).addTo(polyDrawLayerGroup);
-  }
-  const cntEl = document.getElementById("polyVertCount");
-  if (cntEl) cntEl.textContent = String(state.polyDrawPts.length);
+  renderPolyDrawPreview();
 }
 
 function placeMeasurePoint(lat, lng) {
@@ -4750,9 +5114,9 @@ function bindMobileMinimalUI() {
       if (sz === "polygon") {
         setSimpleAreaMode("polygon");
       } else {
-        setSimpleAreaMode("square");
         const roiInp = document.getElementById("inpRoiKm");
         if (roiInp) roiInp.value = sz;
+        setSimpleAreaMode("square");
         syncSimpleSelectorsFromTechnical();
       }
     });
@@ -4874,12 +5238,12 @@ function handleMapContextAction(action) {
 
   const coordStr = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
 
-  if (action === "study_here" || action === "study_detail") {
+  if (action === "study_here" || action === "study_detail" || action === "study_micro") {
     clearCustomPolygon();
     setSimpleAreaMode("square");
-    if (action === "study_detail") {
+    if (action === "study_detail" || action === "study_micro") {
       const roiInp = document.getElementById("inpRoiKm");
-      if (roiInp) roiInp.value = "1";
+      if (roiInp) roiInp.value = action === "study_micro" ? "0.5" : "1";
       syncSimpleSelectorsFromTechnical();
     }
     const s1 = document.getElementById("inpSimpleSearch");
@@ -4997,7 +5361,7 @@ function bindMapContextMenuEvents() {
     }
   });
   document.getElementById("btnDownloadReportHtml")?.addEventListener("click", () => {
-    const rawHtml = state.analysis?.standalone_report_html;
+    const rawHtml = state.latestSyncedReportHtml || state.analysis?.standalone_report_html;
     if (!rawHtml) return;
     const slug = String(state.analysis?.metadata?.roi_name || "GeoAuV2").replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 42);
     downloadTextFile(rawHtml, `Informe_GeoAuV2_${slug}.html`, "text/html;charset=utf-8");

@@ -608,11 +608,14 @@ def render_rgb_composite_b64(
     b: np.ndarray,
     upscale_to: int = 320,
     alpha: int = 238,
+    roi_polygon_mask: Optional[np.ndarray] = None,
 ) -> str:
     """Renderiza un compuesto RGB de 3 bandas con estiramiento robusto P2-P98."""
     h, w = r.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     valid = np.isfinite(r) & np.isfinite(g) & np.isfinite(b)
+    if roi_polygon_mask is not None:
+        valid = valid & roi_polygon_mask
     rgba[:, :, 0] = _stretch_channel_p2_p98(r)
     rgba[:, :, 1] = _stretch_channel_p2_p98(g)
     rgba[:, :, 2] = _stretch_channel_p2_p98(b)

@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/css/styles.css?v=2.9.0" />
+  <link rel="stylesheet" href="/css/styles.css?v=2.9.2" />
 </head>
 <body class="simple-mode">
   <!-- Barra Superior Ejecutiva -->
@@ -122,11 +122,13 @@
         <section class="simple-step-block">
           <h3>📐 2. Área a Evaluar</h3>
           <div class="mobile-size-pills mobile-only" id="mobileSizePills" role="group" aria-label="Tamaño o polígono del área">
+            <button type="button" class="msp-btn" data-msize="0.2">200 m</button>
+            <button type="button" class="msp-btn" data-msize="0.5">500 m</button>
             <button type="button" class="msp-btn" data-msize="1">1 km</button>
             <button type="button" class="msp-btn" data-msize="2">2 km</button>
             <button type="button" class="msp-btn active" data-msize="4">4 km</button>
             <button type="button" class="msp-btn" data-msize="8">8 km</button>
-            <button type="button" class="msp-btn" data-msize="polygon">✏️ Lote</button>
+            <button type="button" class="msp-btn msp-btn-poly" data-msize="polygon">✏️ Lote</button>
           </div>
           <div class="seg-toggle" role="tablist">
             <button type="button" id="btnAreaSquare" class="seg-btn active">Cuadrante</button>
@@ -136,8 +138,10 @@
           <div id="areaSquareControls" class="area-mode-box">
             <label>Tamaño del Cuadrante
               <select id="selSimpleRoiKm">
-                <option value="1">1 × 1 km (100 ha · Predio / Detalle)</option>
-                <option value="2">2 × 2 km (400 ha · Detalle)</option>
+                <option value="0.2">200 × 200 m (4 ha · Micro-lote)</option>
+                <option value="0.5">500 × 500 m (25 ha · Predio / Finca)</option>
+                <option value="1">1 × 1 km (100 ha · Detalle)</option>
+                <option value="2">2 × 2 km (400 ha · Sector)</option>
                 <option value="4" selected>4 × 4 km (1.600 ha · Estándar)</option>
                 <option value="8">8 × 8 km (6.400 ha · Regional)</option>
               </select>
@@ -146,10 +150,21 @@
           </div>
 
           <div id="areaPolygonControls" class="area-mode-box hidden">
-            <div class="btn-row" style="margin:0;">
-              <button type="button" id="btnDrawPolygon" class="btn-small" style="flex:1;justify-content:center;">✏️ Dibujar Lote</button>
-              <button type="button" id="btnUploadPoly" class="btn-small" style="flex:1;justify-content:center;">📁 .KML / .GeoJSON</button>
-              <input type="file" id="inpPolyFile" accept=".kml,.geojson,.json" hidden />
+            <div class="btn-row" style="margin:0;gap:6px;">
+              <button type="button" id="btnDrawPolygon" class="btn-small" style="flex:1;justify-content:center;" title="Marcar vértices haciendo clic en el mapa">✏️ Dibujar</button>
+              <button type="button" id="btnTogglePolyCoords" class="btn-small" style="flex:1;justify-content:center;" title="Pegar o escribir lista de coordenadas GPS">📍 Puntos</button>
+              <button type="button" id="btnUploadPoly" class="btn-small" style="flex:1;justify-content:center;" title="Subir archivo KML, GeoJSON o CSV">📁 Archivo</button>
+              <input type="file" id="inpPolyFile" accept=".kml,.geojson,.json,.csv,.txt" hidden />
+            </div>
+            <div id="polyCoordsPanel" class="poly-coords-panel hidden">
+              <textarea
+                id="inpPolyCoords"
+                rows="4"
+                placeholder="Pegue 3 o más vértices (1 por línea):&#10;7.9465, -75.2065&#10;7.9465, -75.2035&#10;7.9435, -75.2035&#10;7.9435, -75.2065"
+                aria-label="Coordenadas de vértices del lote"
+              ></textarea>
+              <small class="muted-note">Admite Decimal, GMS, DDM, UTM (18N), MAGNA/EPSG:9377 o Google Maps (1 punto por línea).</small>
+              <button type="button" id="btnBuildPolyFromCoords" class="btn-small" style="width:100%;justify-content:center;">✅ Formar Polígono y Estudiar</button>
             </div>
             <div class="poly-status-row">
               <span id="polyStatusChip" class="poly-chip">Sin lote dibujado aún</span>
@@ -307,7 +322,7 @@
 
         <div class="form-grid-2">
           <label>Lado del Cuadrante (km)
-            <input type="number" id="inpRoiKm" min="0.5" max="25" step="0.5" value="4.0" />
+            <input type="number" id="inpRoiKm" min="0.1" max="25" step="0.1" value="4.0" />
           </label>
           <label>Tipo de Yacimiento Esperado
             <select id="inpDepositModelQuick"></select>
@@ -674,9 +689,10 @@
       </div>
 
       <!-- Banner Guía Durante Dibujo de Polígono -->
-      <div id="polyDrawBanner" class="poly-draw-banner simple-ui hidden" role="status">
-        <span>✏️ Haga clic para marcar vértices de su lote (<strong id="polyVertCount">0</strong> puntos)</span>
+      <div id="polyDrawBanner" class="poly-draw-banner hidden" role="status">
+        <span>✏️ Clic en mapa para marcar vértices (<strong id="polyVertCount">0</strong> puntos<span id="polyDrawAreaLive"></span>)</span>
         <div class="btn-row" style="margin:0;">
+          <button type="button" id="btnPolyUndo" class="btn-xs" title="Deshacer último vértice">↩ Deshacer</button>
           <button type="button" id="btnPolyFinish" class="btn-xs">✅ Finalizar y Evaluar</button>
           <button type="button" id="btnPolyCancel" class="btn-xs">✕ Cancelar</button>
         </div>
@@ -1216,6 +1232,9 @@
       <button type="button" class="mcm-item" data-ctx-action="study_detail" role="menuitem">
         <span>🔍</span><span>Estudiar en detalle (1 × 1 km aquí)</span>
       </button>
+      <button type="button" class="mcm-item" data-ctx-action="study_micro" role="menuitem">
+        <span>🔬</span><span>Estudiar micro-lote (500 × 500 m aquí)</span>
+      </button>
       <button type="button" class="mcm-item" data-ctx-action="set_center" role="menuitem">
         <span>🎯</span><span>Fijar centro aquí (sin estudiar aún)</span>
       </button>
@@ -1259,6 +1278,6 @@
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/js/app.js?v=2.9.0"></script>
+  <script src="/js/app.js?v=2.9.2"></script>
 </body>
 </html>

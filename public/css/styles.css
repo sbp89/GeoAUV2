@@ -1530,6 +1530,14 @@ html[data-theme="light"] .poly-draw-banner {
   color: #92400e;
   border-color: #d97706;
 }
+html[data-theme="light"] .poly-coords-panel {
+  background: rgba(248, 250, 252, 0.95);
+  border-color: rgba(148, 163, 184, 0.45);
+}
+html[data-theme="light"] #inpPolyCoords {
+  background: #ffffff;
+  color: #0f172a;
+}
 html[data-theme="light"] .auth-error {
   color: #991b1b;
 }
@@ -1971,6 +1979,35 @@ body.simple-mode .workspace {
   background: rgba(16, 185, 129, 0.12);
   color: #34d399;
   font-weight: 600;
+}
+
+.poly-coords-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border);
+}
+
+#inpPolyCoords {
+  width: 100%;
+  resize: vertical;
+  min-height: 76px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-main);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+#map.poly-drawing-active .leaflet-overlay-pane *,
+#map.poly-drawing-active .leaflet-marker-pane * {
+  pointer-events: none !important;
 }
 
 .simple-accordion {
@@ -3805,9 +3842,13 @@ html[data-theme="light"] .mcm-item.mcm-primary {
 
   .mobile-size-pills {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 6px;
-    margin-bottom: 4px;
+    margin-bottom: 6px;
+  }
+
+  .msp-btn-poly {
+    grid-column: span 2;
   }
 
   .msp-btn {
@@ -4085,7 +4126,7 @@ html[data-theme="light"] .mcm-item.mcm-primary {
   }
 
   /* Banners de Dibujo de Lote y Medición debajo de la cápsula de búsqueda */
-  body.simple-mode .poly-draw-banner,
+  .poly-draw-banner,
   body.simple-mode .measure-readout-card {
     top: calc(68px + env(safe-area-inset-top, 0px));
     left: 12px;

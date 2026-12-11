@@ -680,9 +680,10 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         from PIL import Image
         import base64
         import io
+        import re
         from backend.core.report_generator import build_standalone_html_report
 
-        # Imagen sintética base y overlay RGBA válidos para verificar composición cartográfica
+        # Imagen sintética base y overlay RGBA válidos para verificar composición cartográfica fiel
         buf_base = io.BytesIO()
         Image.new("RGB", (64, 64), (34, 85, 48)).save(buf_base, format="PNG")
         b64_base = "data:image/png;base64," + base64.b64encode(buf_base.getvalue()).decode("ascii")
@@ -691,22 +692,33 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         Image.new("RGBA", (64, 64), (249, 115, 22, 180)).save(buf_ov, format="PNG")
         b64_ov = "data:image/png;base64," + base64.b64encode(buf_ov.getvalue()).decode("ascii")
 
+        poly_geom = {
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[-75.220, 7.930], [-75.190, 7.930], [-75.190, 7.960], [-75.220, 7.960], [-75.220, 7.930]]],
+            },
+        }
         mock_analysis = {
             "metadata": {
                 "roi_name": "Prueba Caucasia",
                 "center_lat": 7.945,
                 "center_lon": -75.205,
                 "roi_size_km": 4.0,
-                "roi_area_ha": 1600.0,
+                "roi_area_ha": 1088.0,
+                "is_custom_polygon": True,
+                "roi_geojson": poly_geom,
                 "bbox": [-75.225, 7.925, -75.185, 7.965],
                 "timestamp": "2026-12-11T05:00:00Z",
             },
             "diagnostics": {"optical_source": "Sentinel-2 COG 16-bit", "cascade_logs": ["OK"]},
+            "favorability_info": {"deposit_model": "auto_dual"},
             "prospectivity_summary": {
                 "mpi": 72.5,
                 "classification_code": "Q1",
                 "confidence": "Alta",
                 "free_targets_count": 1,
+                "structural_stats": {"elevation_min_m": 45, "elevation_max_m": 180, "slope_mean_deg": 4.2},
                 "component_scores": {"spectral": 68, "structural": 75, "geological_sgc": 80, "geophysical": 70},
                 "subsurface_summary": {"subsurface_mpi": 68.4, "paleochannel_area_ha": 420.5, "hand_mean_m": 5.2},
                 "gold_verdict": {"level_code": "ALTA", "headline": "EVIDENCIA ALTA DE ORO", "plain_explanation": "Paleocanales activos."},
@@ -717,23 +729,62 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
             "validation": {"kappa": 0.78, "overall_accuracy": 0.89, "spatial_gain": 3.1, "utm_epsg": 32618, "buffer_m": 250, "confusion_matrix": {"tp": 8, "fp": 1, "fn": 1, "tn": 30}, "f1_score": 0.88},
             "sgc_metrics": {"fault_count": 3, "nearest_fault_km": 0.6, "deposit_count": 2, "dominant_lithology": "Q-al", "lithology_class": "Favorable"},
             "legal_status": {"status_summary": "1 título ANM", "environmental_alert": "Sin RUNAP"},
-            "targets": [{"id": "AU-01", "rank": 1, "priority_code": "P1", "priority": "Muy Alta", "lat": 7.945, "lon": -75.205, "peak_lat": 7.946, "peak_lon": -75.204, "area_ha": 12.4, "score_max": 0.81, "dominant_alteration": "Paleocanal", "legal_state": "Área Libre", "is_free_area": True, "in_protected_area": False}],
-            "ml_summary": {"method": "K-Means++", "clusters": [{"cluster_id": 1, "geological_zone": "Aluvial", "area_pct": 25.0}]},
+            "targets": [
+                {"id": "AU-01", "rank": 1, "priority_code": "P1", "priority": "Muy Alta", "lat": 7.945, "lon": -75.205, "peak_lat": 7.946, "peak_lon": -75.204, "area_ha": 12.4, "score_max": 0.81, "dominant_alteration": "Paleocanal", "legal_state": "Área Libre", "is_free_area": True, "in_protected_area": False},
+                {"id": "AU-02", "rank": 2, "priority_code": "P2", "priority": "Media", "lat": 7.940, "lon": -75.210, "peak_lat": 7.940, "peak_lon": -75.210, "area_ha": 5.1, "score_max": 0.69, "dominant_alteration": "Terraza", "legal_state": "⛔ Restricción Ambiental RUNAP", "is_free_area": False, "is_env_restricted": True},
+            ],
             "geoai_plan": {"executive_narrative": "Resumen ejecutivo.", "phases": [{"phase": "Fase 1", "actions": ["Muestreo GPS"]}]},
-            "methodology_audit": {"sources_active": [], "surface_breakdown": {}, "prefeasibility_scope": {}},
+            "methodology_audit": {"deposit_model_label": "Automático Dual", "sources_active": [], "surface_breakdown": {}, "prefeasibility_scope": {}},
             "raster_overlays": {"rgb_natural_432": b64_base, "paleo_subsurface": b64_ov, "gold_hotspots": b64_ov},
             "vector_layers": {
-                "titulos_vigentes": {"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[-75.215, 7.935], [-75.195, 7.935], [-75.195, 7.955], [-75.215, 7.955], [-75.215, 7.935]]]}}]},
+                "titulos_vigentes": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"EXPEDIENTE": "EXP-123", "TITULAR": "Minera Prueba SAS", "MINERALES": "ORO", "ETAPA": "Explotación"}, "geometry": {"type": "Polygon", "coordinates": [[[-75.215, 7.935], [-75.195, 7.935], [-75.195, 7.955], [-75.215, 7.955], [-75.215, 7.935]]]}}]},
                 "fallas": {"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[-75.22, 7.93], [-75.19, 7.96]]}}]},
             },
         }
         report_html = build_standalone_html_report(mock_analysis)
-        self.assertIn("data:image/jpeg;base64,", report_html)
-        self.assertGreaterEqual(report_html.count("data:image/jpeg;base64,"), 2)
-        self.assertIn("EVIDENCIA ALTA DE ORO", report_html)
-        self.assertIn("Trazabilidad Científica", report_html)
-        self.assertIn("window.print()", report_html)
+        self.assertEqual(report_html.count("data:image/jpeg;base64,"), 1)
+        m_jpg = re.search(r"data:image/jpeg;base64,([A-Za-z0-9+/=]+)", report_html)
+        self.assertIsNotNone(m_jpg)
+        im_map = Image.open(io.BytesIO(base64.b64decode(m_jpg.group(1))))
+        self.assertGreaterEqual(im_map.width, 960)
+        self.assertGreaterEqual(im_map.height, 600)
+
+        for expected in (
+            "EVIDENCIA ALTA DE ORO",
+            "Trazabilidad Científica",
+            "window.print()",
+            "⛔ En RUNAP",
+            "EXP-123",
+            "Minera Prueba SAS",
+            "Perímetro del Lote Evaluado",
+            "Acción Recomendada en Campo",
+            "7°56",
+        ):
+            self.assertIn(expected, report_html)
         self.assertLess(len(report_html), 450_000)
+
+        # Endpoint de sincronización de mapa según vista en vivo
+        r_sync = self.client.post("/api/report/render-map", json={
+            "metadata": mock_analysis["metadata"],
+            "targets": mock_analysis["targets"],
+            "vector_layers": mock_analysis["vector_layers"],
+            "overlay_uri": b64_ov,
+            "rgb_fallback_uri": b64_base,
+            "overlay_key": "gold_hotspots",
+            "basemap_key": "esri_sat",
+            "opacity": 0.72,
+            "show_labels": True,
+            "show_anm": True,
+            "show_fallas": True,
+            "show_runap": True,
+            "show_targets": True,
+        })
+        self.assertEqual(r_sync.status_code, 200)
+        d_sync = r_sync.json()
+        self.assertTrue(d_sync["map_jpeg_uri"].startswith("data:image/jpeg;base64,"))
+        im_sync = Image.open(io.BytesIO(base64.b64decode(d_sync["map_jpeg_uri"].split(",", 1)[1])))
+        self.assertGreaterEqual(im_sync.width, 960)
+        self.assertIn("Escala 5 Colores", d_sync["layer_title"])
 
     def test_multiformat_coordinate_parser_and_api(self) -> None:
         from backend.utils.geo_utils import parse_coordinate_string
@@ -777,6 +828,91 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         r_bad = self.client.get("/api/parse-coordinates", params={"q": "texto sin coordenadas"})
         self.assertEqual(r_bad.status_code, 200)
         self.assertFalse(r_bad.json()["found"])
+
+    def test_custom_polygon_study_and_small_presets(self) -> None:
+        import base64
+        import io
+        from PIL import Image
+
+        # 1. Validar UI HTML con nuevos tamaños pequeños (200m, 500m) y constructores de polígono
+        r_root = self.client.get("/")
+        self.assertEqual(r_root.status_code, 200)
+        for token in (
+            'value="0.2"',
+            'value="0.5"',
+            'data-msize="0.2"',
+            'data-msize="0.5"',
+            "btnTogglePolyCoords",
+            "inpPolyCoords",
+            "btnBuildPolyFromCoords",
+            "btnPolyUndo",
+            "study_micro",
+        ):
+            self.assertIn(token, r_root.text)
+
+        # 2. Cuadrantes pequeños predeterminados: 200x200 m (4 ha) y 500x500 m (25 ha)
+        for sz_km, exp_ha, exp_lbl in ((0.2, 4.0, "200×200 m"), (0.5, 25.0, "500×500 m")):
+            r_sm = self.client.post("/api/analyze", json={
+                "lat": 7.0792,
+                "lon": -74.6988,
+                "roi_size_km": sz_km,
+                "deposit_model": "auto_dual",
+                "save_to_cloud": False,
+            })
+            self.assertEqual(r_sm.status_code, 200)
+            d_sm = r_sm.json()
+            self.assertFalse(d_sm["metadata"]["is_custom_polygon"])
+            self.assertAlmostEqual(d_sm["metadata"]["roi_area_ha"], exp_ha, delta=0.1)
+            self.assertIn(exp_lbl, d_sm["standalone_report_html"])
+
+        # 3. Polígono pequeño en rombo (~250m) enviado como FeatureCollection:
+        #    verifica recorte ajustado, área geodésica y transparencia exterior en overlays
+        diamond_fc = {
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"name": "Lote Rombo"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-74.6988, 7.0812],
+                        [-74.6968, 7.0792],
+                        [-74.6988, 7.0772],
+                        [-74.7008, 7.0792],
+                        [-74.6988, 7.0812],
+                    ]],
+                },
+            }],
+        }
+        r_poly = self.client.post("/api/analyze", json={
+            "lat": 7.0792,
+            "lon": -74.6988,
+            "roi_size_km": 4.0,
+            "polygon_geojson": diamond_fc,
+            "deposit_model": "auto_dual",
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_poly.status_code, 200)
+        d_poly = r_poly.json()
+        self.assertTrue(d_poly["metadata"]["is_custom_polygon"])
+        self.assertLess(d_poly["metadata"]["roi_area_ha"], 15.0)
+        self.assertGreater(d_poly["metadata"]["roi_area_ha"], 5.0)
+        # Padding ajustado al lote (bbox mucho menor que 1 km)
+        pb = d_poly["metadata"]["bbox"]
+        self.assertLess(pb[2] - pb[0], 0.006)
+        self.assertLess(pb[3] - pb[1], 0.006)
+        self.assertIn("Polígono de Lote / Finca", d_poly["standalone_report_html"])
+
+        # Verificar que las esquinas exteriores al rombo estén transparentes (alpha == 0) en capas raster
+        for layer_key in ("paleo_subsurface", "gold_hotspots", "alluvial_placer", "ml_clusters"):
+            uri = d_poly["raster_overlays"][layer_key]
+            self.assertTrue(uri.startswith("data:image/png;base64,"))
+            raw_bytes = base64.b64decode(uri.split(",", 1)[1])
+            im = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+            w_im, h_im = im.size
+            for cx, cy in ((0, 0), (w_im - 1, 0), (0, h_im - 1), (w_im - 1, h_im - 1)):
+                _, _, _, alpha_px = im.getpixel((cx, cy))
+                self.assertEqual(alpha_px, 0, f"Esquina ({cx},{cy}) no recortada en {layer_key}")
 
     def test_zero_external_system_traces_in_repository(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
