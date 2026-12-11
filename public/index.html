@@ -2,7 +2,9 @@
 <html lang="es" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>GeoAuV2 — Plataforma Inteligente de Prospección Aurífera</title>
   <meta name="description" content="Plataforma avanzada de prospección aurífera con mapas satelitales sin nubes, fusión multisensor (Sentinel-2, ASTER, Landsat), IA geocientífica, magnetometría 3D, perfil transversal y cruce catastral ANM/SGC." />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -10,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/css/styles.css?v=2.5.0" />
+  <link rel="stylesheet" href="/css/styles.css?v=2.8.0" />
 </head>
 <body class="simple-mode">
   <!-- Barra Superior Ejecutiva -->
@@ -83,8 +85,10 @@
 
   <!-- Escenario Principal: Interfaz Limpia (Simple) + Visor Sin Nubes + Drawer Resultados -->
   <main class="workspace" id="mainWorkspace">
+    <div id="mobileSheetBackdrop" class="mobile-sheet-backdrop hidden" aria-hidden="true"></div>
     <!-- Sidebar Limpio Predeterminado Estilo GeoAu -->
     <aside class="simple-sidebar simple-ui" id="simpleSidebar" aria-label="Configuración rápida de estudio aurífero">
+      <div class="mobile-sheet-handle" aria-hidden="true"><span></span></div>
       <div class="simple-sb-head">
         <div class="brand">
           <div class="brand-icon" aria-hidden="true">Au</div>
@@ -125,6 +129,13 @@
 
         <section class="simple-step-block">
           <h3>📐 2. Área a Evaluar</h3>
+          <div class="mobile-size-pills mobile-only" id="mobileSizePills" role="group" aria-label="Tamaño o polígono del área">
+            <button type="button" class="msp-btn" data-msize="1">1 km</button>
+            <button type="button" class="msp-btn" data-msize="2">2 km</button>
+            <button type="button" class="msp-btn active" data-msize="4">4 km</button>
+            <button type="button" class="msp-btn" data-msize="8">8 km</button>
+            <button type="button" class="msp-btn" data-msize="polygon">✏️ Lote</button>
+          </div>
           <div class="seg-toggle" role="tablist">
             <button type="button" id="btnAreaSquare" class="seg-btn active">Cuadrante</button>
             <button type="button" id="btnAreaPolygon" class="seg-btn">Mi Lote / Finca</button>
@@ -155,16 +166,18 @@
           </div>
         </section>
 
-        <section class="simple-step-block">
-          <h3>🪨 3. Tipo de Oro</h3>
-          <select id="selSimpleGoldType" aria-label="Tipo de Oro a Buscar">
-            <option value="auto_dual" selected>✨ Automático (Vetas + Oro en Ríos/Aluvial)</option>
-            <option value="orogenico_vetas">⛏️ Oro en Montaña / Vetas (Filones)</option>
-            <option value="aluvial_placer">🌊 Oro en Ríos / Aluvial (Terrazas)</option>
-            <option value="epitermal_bs">🌋 Oro Epitermal (Baja Sulfuración)</option>
-            <option value="epitermal_as">🔥 Oro Epitermal (Alta Sulfuración)</option>
-            <option value="porfido">⛰️ Pórfido Aurífero Au-Cu</option>
-          </select>
+        <section class="simple-step-block simple-run-section">
+          <div class="mobile-hide-goldtype">
+            <h3>🪨 3. Tipo de Oro</h3>
+            <select id="selSimpleGoldType" aria-label="Tipo de Oro a Buscar">
+              <option value="auto_dual" selected>✨ Automático (Vetas + Oro en Ríos/Aluvial)</option>
+              <option value="orogenico_vetas">⛏️ Oro en Montaña / Vetas (Filones)</option>
+              <option value="aluvial_placer">🌊 Oro en Ríos / Aluvial (Terrazas)</option>
+              <option value="epitermal_bs">🌋 Oro Epitermal (Baja Sulfuración)</option>
+              <option value="epitermal_as">🔥 Oro Epitermal (Alta Sulfuración)</option>
+              <option value="porfido">⛰️ Pórfido Aurífero Au-Cu</option>
+            </select>
+          </div>
 
           <button type="button" id="btnSimpleRun" class="btn-primary simple-run-btn">
             <span class="pulse-dot"></span>
@@ -240,6 +253,7 @@
 
     <!-- Panel Lateral Izquierdo Técnico -->
     <aside class="side-panel" id="leftSidePanel">
+      <div class="mobile-sheet-handle" aria-hidden="true"><span></span></div>
       <div class="mobile-sheet-bar">
         <strong>⚙️ Configuración Geocientífica (9 Pasos)</strong>
         <button type="button" id="btnCloseLeftMobile" class="btn-xs">🗺️ Ver Mapa ✕</button>
@@ -637,6 +651,10 @@
 
           <!-- Popover Limpio de Capas -->
           <div id="simpleLayersPopover" class="simple-layers-popover hidden" role="dialog" aria-label="Capas del mapa">
+            <div class="slp-plasma-bar mobile-only" aria-hidden="true">
+              <div class="slp-plasma-track"></div>
+              <div class="slp-plasma-ticks"><span>Fondo</span><span>Río</span><span>Terrazas</span><span>Oro</span></div>
+            </div>
             <div class="slp-section">
               <div class="slp-title">Visualización de Oro</div>
               <button type="button" class="slp-opt active" data-layer="paleo_subsurface">🌋 Paleocanales, Subsuelo y Oro (5 Sensores)</button>
@@ -765,6 +783,31 @@
 
       <div id="map" role="application" aria-label="Visor satelital interactivo de prospección aurífera"></div>
 
+      <!-- Interfaz Minimalista Flotante Exclusiva Mobile -->
+      <div id="mobileTopBar" class="mobile-top-bar mobile-only">
+        <button type="button" id="btnMobileSearchTrigger" class="mtb-search-btn" aria-label="Buscar ubicación o finca">
+          <span class="mtb-ico">🔍</span>
+          <span id="mobileSearchLabel" class="mtb-placeholder">Buscar municipio, río o GPS...</span>
+        </button>
+        <button type="button" id="btnMobileQuickGps" class="mtb-icon-btn" title="Mi ubicación GPS" aria-label="Mi GPS">📍</button>
+        <button type="button" id="btnMobileMoreMenu" class="mtb-icon-btn" title="Más opciones" aria-label="Menú">⋮</button>
+      </div>
+
+      <div id="mobileMoreMenu" class="mobile-more-menu mobile-only hidden" role="menu" aria-label="Opciones rápidas">
+        <button type="button" class="mmm-item" data-mmenu="users" role="menuitem">👥 Usuarios</button>
+        <button type="button" class="mmm-item" data-mmenu="theme" role="menuitem">🌗 Cambiar tema</button>
+        <button type="button" class="mmm-item" data-mmenu="sources" role="menuitem">🔬 Fuentes satelitales</button>
+        <button type="button" class="mmm-item" data-mmenu="guide" role="menuitem">📖 Guía rápida</button>
+        <div class="mmm-sep"></div>
+        <button type="button" class="mmm-item mmm-danger" data-mmenu="logout" role="menuitem">🚪 Cerrar sesión</button>
+      </div>
+
+      <div id="mobileMapFabs" class="mobile-map-fabs mobile-only" aria-label="Herramientas del mapa">
+        <button type="button" id="btnMobileFabLayers" class="mmf-btn" title="Capas de oro y mapa" aria-label="Capas">🗂️</button>
+        <button type="button" id="btnMobileFabPeek" class="mmf-btn" title="Ver terreno satelital real" aria-label="Ver terreno">👁️</button>
+        <button type="button" id="btnMobileFabMeasure" class="mmf-btn" title="Medir distancia entre dos puntos" aria-label="Medir distancia">📏</button>
+      </div>
+
       <!-- Leyenda Dinámica de Interpretación Aurífera (Inferior Izquierda) -->
       <div class="map-legend" id="mapLegendCard">
         <div class="legend-head">
@@ -801,7 +844,14 @@
         <span id="simpleHoverBadge" class="verdict-pill neutral">Mueva el cursor sobre la zona</span>
         <span id="simpleHoverMsg" class="shb-msg">Pase el puntero dentro del área estudiada para medir presencia de oro y elevación exacta.</span>
         <span id="simpleHoverCoords" class="mono shb-meta">--</span>
+        <button type="button" id="btnCloseMobileHover" class="shb-close mobile-only" aria-label="Ocultar lectura">✕</button>
       </div>
+
+      <button type="button" id="mobileVerdictPill" class="mobile-verdict-pill hidden" aria-label="Ver resultado completo del estudio">
+        <span class="mvp-dot" id="mvpDot"></span>
+        <span class="mvp-text" id="mvpText">Ver resultado</span>
+        <span class="mvp-cta">Detalles ›</span>
+      </button>
 
       <!-- HUD Inferior Derecho: Diagnóstico Instantáneo bajo el Cursor (Modo Técnico) -->
       <div class="spectral-hud" id="spectralHud">
@@ -843,6 +893,7 @@
 
     <!-- Drawer Derecho: Resultados Claros de Oro -->
     <aside class="exec-drawer" id="execDrawer">
+      <div class="mobile-sheet-handle" aria-hidden="true"><span></span></div>
       <div class="drawer-header">
         <div>
           <h2>Estudio de Depósitos de Oro</h2>
@@ -853,6 +904,17 @@
 
       <!-- BLOQUE 1: Veredicto Directo ¿Hay Depósitos de Oro? -->
       <div class="card-block verdict-master-card" id="verdictMasterCard">
+        <div id="mobileResultHero" class="mobile-result-hero mobile-only">
+          <div class="mrh-score" id="mrhScore">--%</div>
+          <div class="mrh-info">
+            <div class="mrh-title" id="mrhTitle">Sin estudio aún</div>
+            <div class="mrh-chips" id="mrhChips"></div>
+          </div>
+        </div>
+        <details class="mobile-tech-details mobile-only" id="mobileDetailAccordion">
+          <summary>Ver detalle geológico y subsuelo</summary>
+          <div id="mobileDetailBody" class="mtd-body"></div>
+        </details>
         <h3 class="simple-block-title">🏆 1. ¿Hay Depósitos de Oro?</h3>
         <div id="simpleVerdictBox" class="simple-verdict-box">
           <div id="verdictHeadline" class="verdict-banner">Analizando evidencia satelital de oro...</div>
@@ -933,6 +995,9 @@
             <button type="button" id="btnQuickPdf" class="btn-xs" title="Abrir informe técnico imprimible">📄 PDF</button>
           </div>
         </div>
+        <button type="button" id="btnDrawerFullPdf" class="btn-primary simple-run-btn drawer-pdf-cta" title="Abrir informe imprimible en PDF con imágenes del mapa y análisis completo">
+          <span>🖨️ Descargar / Imprimir Informe PDF (con Mapa)</span>
+        </button>
         <div id="execHotspotsList" class="targets-list"></div>
       </div>
 
@@ -948,7 +1013,7 @@
   <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="Navegación principal móvil">
     <button type="button" class="mnav-btn simple-ui" data-mview="left">
       <span class="mnav-ico">🔍</span>
-      <span>Zona</span>
+      <span>Buscar</span>
     </button>
     <button type="button" class="mnav-btn active" data-mview="map">
       <span class="mnav-ico">🗺️</span>
@@ -961,6 +1026,7 @@
     <button type="button" class="mnav-btn" data-mview="right">
       <span class="mnav-ico">📊</span>
       <span>Resultado</span>
+      <span id="mnavResultBadge" class="mnav-badge hidden">0</span>
     </button>
     <button type="button" class="mnav-btn expert-only" data-mview="method">
       <span class="mnav-ico">🔬</span>
@@ -1084,6 +1150,26 @@
     </div>
   </div>
 
+  <!-- Modal Integrado de Vista Previa e Impresión PDF del Informe -->
+  <div id="reportPreviewModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reportModalTitle">
+    <div class="modal-card modal-report-wide">
+      <div class="row-between report-modal-head">
+        <div>
+          <h2 id="reportModalTitle" style="margin:0;">📄 Informe Técnico Imprimible con Mapas — GeoAuV2</h2>
+          <small class="muted-note">Vista previa lista para imprimir o guardar como PDF conservando mapas y colores.</small>
+        </div>
+        <div class="btn-row" style="margin:0;align-items:center;">
+          <button type="button" id="btnPrintReportFrame" class="btn-primary btn-small">🖨️ Imprimir / Guardar PDF</button>
+          <button type="button" id="btnDownloadReportHtml" class="btn-small">⬇ Guardar .HTML</button>
+          <button type="button" id="btnCloseReportModal" class="btn-icon" aria-label="Cerrar">✕</button>
+        </div>
+      </div>
+      <div class="report-frame-wrap">
+        <iframe id="reportPreviewFrame" title="Vista previa del informe GeoAuV2"></iframe>
+      </div>
+    </div>
+  </div>
+
   <!-- Pantalla de Login Seguro (Bloqueo de Ingresos No Autorizados) -->
   <div id="authLoginOverlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
     <div class="auth-card">
@@ -1125,10 +1211,62 @@
     </div>
   </div>
 
+  <!-- Menú Contextual con Clic Derecho en el Mapa -->
+  <div id="mapContextMenu" class="map-context-menu hidden" role="menu" aria-label="Acciones en el punto del mapa">
+    <div class="mcm-header">
+      <div class="mcm-coords mono" id="mcmCoords">📍 0.00000, 0.00000</div>
+      <div class="mcm-meta hidden" id="mcmMeta"></div>
+    </div>
+    <div class="mcm-group">
+      <button type="button" class="mcm-item mcm-primary" data-ctx-action="study_here" role="menuitem">
+        <span>⚡</span><span>Estudiar este punto aquí</span>
+      </button>
+      <button type="button" class="mcm-item" data-ctx-action="study_detail" role="menuitem">
+        <span>🔍</span><span>Estudiar en detalle (1 × 1 km aquí)</span>
+      </button>
+      <button type="button" class="mcm-item" data-ctx-action="set_center" role="menuitem">
+        <span>🎯</span><span>Fijar centro aquí (sin estudiar aún)</span>
+      </button>
+    </div>
+    <div class="mcm-sep"></div>
+    <div class="mcm-group">
+      <button type="button" class="mcm-item" data-ctx-action="measure_from_here" role="menuitem">
+        <span>📏</span><span>Medir distancia desde aquí</span>
+      </button>
+      <button type="button" class="mcm-item" data-ctx-action="draw_lot_from_here" role="menuitem">
+        <span>✏️</span><span>Dibujar lote / finca desde aquí</span>
+      </button>
+      <button type="button" class="mcm-item" data-ctx-action="toggle_peek" role="menuitem">
+        <span>👁️</span><span>Alternar Terreno Real (sin colores)</span>
+      </button>
+    </div>
+    <div class="mcm-sep"></div>
+    <div class="mcm-group">
+      <button type="button" class="mcm-item" data-ctx-action="download_pdf" role="menuitem">
+        <span>📄</span><span>Descargar informe PDF imprimible (con mapa)</span>
+      </button>
+      <button type="button" class="mcm-item" data-ctx-action="export_gpx" role="menuitem">
+        <span>📍</span><span>Exportar focos GPS (.GPX)</span>
+      </button>
+    </div>
+    <div class="mcm-sep"></div>
+    <div class="mcm-group">
+      <button type="button" class="mcm-item hidden" id="mcmFeatureInfoBtn" data-ctx-action="open_feature_popup" role="menuitem">
+        <span>📜</span><span id="mcmFeatureInfoLbl">Ver información de licencia / capa</span>
+      </button>
+      <button type="button" class="mcm-item" data-ctx-action="copy_coords" role="menuitem">
+        <span>📋</span><span>Copiar coordenadas GPS</span>
+      </button>
+      <button type="button" class="mcm-item" data-ctx-action="open_gmaps" role="menuitem">
+        <span>🧭</span><span>Abrir en Google Maps</span>
+      </button>
+    </div>
+  </div>
+
   <!-- Contenedor de Notificaciones Toast -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/js/app.js?v=2.5.0"></script>
+  <script src="/js/app.js?v=2.8.0"></script>
 </body>
 </html>

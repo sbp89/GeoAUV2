@@ -676,6 +676,65 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         self.assertGreaterEqual(len(audit["sources_active"]), 4)
         self.assertIn("Trazabilidad Científica", body["standalone_report_html"])
 
+    def test_printable_pdf_report_with_map_images(self) -> None:
+        from PIL import Image
+        import base64
+        import io
+        from backend.core.report_generator import build_standalone_html_report
+
+        # Imagen sintética base y overlay RGBA válidos para verificar composición cartográfica
+        buf_base = io.BytesIO()
+        Image.new("RGB", (64, 64), (34, 85, 48)).save(buf_base, format="PNG")
+        b64_base = "data:image/png;base64," + base64.b64encode(buf_base.getvalue()).decode("ascii")
+
+        buf_ov = io.BytesIO()
+        Image.new("RGBA", (64, 64), (249, 115, 22, 180)).save(buf_ov, format="PNG")
+        b64_ov = "data:image/png;base64," + base64.b64encode(buf_ov.getvalue()).decode("ascii")
+
+        mock_analysis = {
+            "metadata": {
+                "roi_name": "Prueba Caucasia",
+                "center_lat": 7.945,
+                "center_lon": -75.205,
+                "roi_size_km": 4.0,
+                "roi_area_ha": 1600.0,
+                "bbox": [-75.225, 7.925, -75.185, 7.965],
+                "timestamp": "2026-12-11T05:00:00Z",
+            },
+            "diagnostics": {"optical_source": "Sentinel-2 COG 16-bit", "cascade_logs": ["OK"]},
+            "prospectivity_summary": {
+                "mpi": 72.5,
+                "classification_code": "Q1",
+                "confidence": "Alta",
+                "free_targets_count": 1,
+                "component_scores": {"spectral": 68, "structural": 75, "geological_sgc": 80, "geophysical": 70},
+                "subsurface_summary": {"subsurface_mpi": 68.4, "paleochannel_area_ha": 420.5, "hand_mean_m": 5.2},
+                "gold_verdict": {"level_code": "ALTA", "headline": "EVIDENCIA ALTA DE ORO", "plain_explanation": "Paleocanales activos."},
+                "color_scale_tiers": [
+                    {"short_label": "Alta", "range_label": "68–80%", "color_hex": "#f97316", "area_ha": 86.0, "pct_of_roi": 5.4, "meaning": "Depósito probable"}
+                ],
+            },
+            "validation": {"kappa": 0.78, "overall_accuracy": 0.89, "spatial_gain": 3.1, "utm_epsg": 32618, "buffer_m": 250, "confusion_matrix": {"tp": 8, "fp": 1, "fn": 1, "tn": 30}, "f1_score": 0.88},
+            "sgc_metrics": {"fault_count": 3, "nearest_fault_km": 0.6, "deposit_count": 2, "dominant_lithology": "Q-al", "lithology_class": "Favorable"},
+            "legal_status": {"status_summary": "1 título ANM", "environmental_alert": "Sin RUNAP"},
+            "targets": [{"id": "AU-01", "rank": 1, "priority_code": "P1", "priority": "Muy Alta", "lat": 7.945, "lon": -75.205, "peak_lat": 7.946, "peak_lon": -75.204, "area_ha": 12.4, "score_max": 0.81, "dominant_alteration": "Paleocanal", "legal_state": "Área Libre", "is_free_area": True, "in_protected_area": False}],
+            "ml_summary": {"method": "K-Means++", "clusters": [{"cluster_id": 1, "geological_zone": "Aluvial", "area_pct": 25.0}]},
+            "geoai_plan": {"executive_narrative": "Resumen ejecutivo.", "phases": [{"phase": "Fase 1", "actions": ["Muestreo GPS"]}]},
+            "methodology_audit": {"sources_active": [], "surface_breakdown": {}, "prefeasibility_scope": {}},
+            "raster_overlays": {"rgb_natural_432": b64_base, "paleo_subsurface": b64_ov, "gold_hotspots": b64_ov},
+            "vector_layers": {
+                "titulos_vigentes": {"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[-75.215, 7.935], [-75.195, 7.935], [-75.195, 7.955], [-75.215, 7.955], [-75.215, 7.935]]]}}]},
+                "fallas": {"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[-75.22, 7.93], [-75.19, 7.96]]}}]},
+            },
+        }
+        report_html = build_standalone_html_report(mock_analysis)
+        self.assertIn("data:image/jpeg;base64,", report_html)
+        self.assertGreaterEqual(report_html.count("data:image/jpeg;base64,"), 2)
+        self.assertIn("EVIDENCIA ALTA DE ORO", report_html)
+        self.assertIn("Trazabilidad Científica", report_html)
+        self.assertIn("window.print()", report_html)
+        self.assertLess(len(report_html), 450_000)
+
     def test_zero_external_system_traces_in_repository(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         forbidden_tokens = [
