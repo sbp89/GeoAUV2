@@ -128,7 +128,10 @@ def build_standalone_html_report(analysis: Dict[str, Any]) -> str:
   <strong>Roca/Suelo Observable:</strong> {surf.get('valid_rock_soil_pct', 0)}% ·
   <strong>Bosque Enmascarado:</strong> {surf.get('vegetation_masked_pct', 0)}% ·
   <strong>Nubes SCL:</strong> {surf.get('cloud_nodata_pct', 0)}% ·
-  <strong>Filtro Urbano:</strong> {surf.get('urban_masked_pct', 0)}%
+  <strong>Filtro Urbano:</strong> {surf.get('urban_masked_pct', 0)}%<br>
+  <strong>Subsuelo &amp; Paleocanales (5 Sensores):</strong> {(prosp.get('subsurface_summary') or {}).get('subsurface_verdict_label', 'Evaluado')} ·
+  MPI Subsuelo: <strong>{(prosp.get('subsurface_summary') or {}).get('subsurface_mpi', '--')}/100</strong> ·
+  Área Paleocanales/Terrazas: <strong>{(prosp.get('subsurface_summary') or {}).get('paleochannel_area_ha', 0)} ha</strong>
 </p>
 <table>
   <thead><tr><th>Componente</th><th>Fuente / Motor en Uso</th><th>Estado</th><th>Especificación Técnica</th></tr></thead>

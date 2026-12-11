@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 
 APP_NAME = "GeoAuV2"
 APP_TITLE = "GeoAuV2 — Plataforma Inteligente de Prospección Aurífera"
-APP_VERSION = "2.4.2"
+APP_VERSION = "2.5.0"
 
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 SERVER_PORT = int(os.getenv("PORT", "8000"))
@@ -81,6 +81,8 @@ ANM_SOLICITUDES_URL = ANM_SOLICITUDES_URLS[0]
 
 # Catálogos Satelitales STAC y Mosaicos Ópticos Libres de Nubes Actualizados
 EARTH_SEARCH_STAC_URL = "https://earth-search.aws.element84.com/v1/search"
+PLANETARY_COMPUTER_STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1/search"
+PLANETARY_COMPUTER_SAS_URL = "https://planetarycomputer.microsoft.com/api/sas/v1/token"
 EOX_S2_WMS_URL = "https://tiles.maps.eox.at/wms"
 EOX_CLOUDLESS_LAYERS: List[str] = ["s2cloudless-2024", "s2cloudless-2023", "s2cloudless-2021"]
 GOOGLE_SAT_TILE_URL = "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"

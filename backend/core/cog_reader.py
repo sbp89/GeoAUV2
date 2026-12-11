@@ -5,9 +5,11 @@ y topografía radar oficial de 30 metros (Copernicus DEM GLO-30 float32) descarg
 las teselas internas del cuadrante de estudio sin requerir binarios GDAL pesados en entorno serverless.
 """
 from concurrent.futures import ThreadPoolExecutor
+import json
 import math
 import ssl
 import struct
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.request
 import zlib
@@ -15,10 +17,15 @@ import zlib
 import numpy as np
 from PIL import Image
 from pyproj import Transformer
+from scipy.ndimage import convolve, gaussian_filter, uniform_filter
+
+from backend.config import PLANETARY_COMPUTER_SAS_URL, PLANETARY_COMPUTER_STAC_URL
 
 
-_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 12: 8}
-_TYPE_FMTS = {1: "B", 3: "H", 4: "I", 12: "d"}
+_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 12: 8, 16: 8}
+_TYPE_FMTS = {1: "B", 3: "H", 4: "I", 12: "d", 16: "Q"}
+_SAS_TOKEN_CACHE: Dict[str, Tuple[float, str]] = {}
+_ON_DEMAND_TAGS = {324, 325, 33550, 33922}
 
 
 def _ssl_ctx() -> ssl.SSLContext:
@@ -40,44 +47,116 @@ def _http_range_get(url: str, start: int, end_inclusive: int, timeout: float = 4
         return resp.read()
 
 
-def _parse_tiff_ifds(header_bytes: bytes) -> List[Dict[int, Any]]:
-    """Extrae la cadena de directorios IFD (resolución nativa + pirámides internas) de un archivo COG."""
+def _parse_tiff_ifds(
+    header_bytes: bytes,
+    url: Optional[str] = None,
+    timeout: float = 4.2,
+) -> List[Dict[int, Any]]:
+    """Extrae la cadena de directorios IFD (TIFF clásico y BigTIFF), leyendo arreglos grandes bajo demanda."""
     if len(header_bytes) < 16:
         return []
     magic = header_bytes[:2]
     if magic not in (b"II", b"MM"):
         return []
     endian = "<" if magic == b"II" else ">"
-    ver, ifd_off = struct.unpack(endian + "HI", header_bytes[2:8])
-    if ver != 42:
+    ver = struct.unpack(endian + "H", header_bytes[2:4])[0]
+    if ver not in (42, 43):
         return []
+    is_big = ver == 43
+    if is_big:
+        ifd_off = struct.unpack(endian + "Q", header_bytes[8:16])[0]
+    else:
+        ifd_off = struct.unpack(endian + "I", header_bytes[4:8])[0]
+
+    def _read_bytes_range(off: int, blen: int) -> Optional[bytes]:
+        if off + blen <= len(header_bytes):
+            return header_bytes[off : off + blen]
+        if url:
+            try:
+                return _http_range_get(url, off, off + blen - 1, timeout=timeout)
+            except Exception:
+                return None
+        return None
 
     ifds: List[Dict[int, Any]] = []
     visited = set()
-    while 0 < ifd_off < len(header_bytes) - 2 and ifd_off not in visited:
+    hdr_buf = header_bytes
+    while ifd_off > 0 and ifd_off not in visited:
         visited.add(ifd_off)
-        num_entries = struct.unpack(endian + "H", header_bytes[ifd_off : ifd_off + 2])[0]
-        pos = ifd_off + 2
-        if pos + num_entries * 12 + 4 > len(header_bytes):
+        if ifd_off + 20 >= len(hdr_buf):
+            if url and ifd_off < 10_000_000:
+                try:
+                    extra = _http_range_get(url, ifd_off, ifd_off + 8191, timeout=timeout)
+                    base_off = ifd_off
+                    hdr_buf = extra
+                    rel_off = 0
+                except Exception:
+                    break
+            else:
+                break
+        else:
+            base_off = 0
+            rel_off = ifd_off
+
+        if is_big:
+            if rel_off + 8 > len(hdr_buf):
+                break
+            num_entries = struct.unpack(endian + "Q", hdr_buf[rel_off : rel_off + 8])[0]
+            pos = rel_off + 8
+            entry_sz, next_sz = 20, 8
+        else:
+            if rel_off + 2 > len(hdr_buf):
+                break
+            num_entries = struct.unpack(endian + "H", hdr_buf[rel_off : rel_off + 2])[0]
+            pos = rel_off + 2
+            entry_sz, next_sz = 12, 4
+
+        if num_entries > 200:
             break
+        needed_end = pos + num_entries * entry_sz + next_sz
+        if needed_end > len(hdr_buf):
+            if url:
+                try:
+                    hdr_buf = _http_range_get(url, base_off + rel_off, base_off + needed_end + 1024, timeout=timeout)
+                    base_off = base_off + rel_off
+                    pos = 8 if is_big else 2
+                except Exception:
+                    break
+            else:
+                break
+
         tags: Dict[int, Any] = {"_endian": endian}
         for _ in range(num_entries):
-            tag, typ, cnt, val_off = struct.unpack(endian + "HHII", header_bytes[pos : pos + 12])
-            pos += 12
+            if is_big:
+                tag, typ, cnt, val_off = struct.unpack(endian + "HHQQ", hdr_buf[pos : pos + 20])
+                inline_lim = 8
+                inline_fmt = "Q"
+            else:
+                tag, typ, cnt, val_off = struct.unpack(endian + "HHII", hdr_buf[pos : pos + 12])
+                inline_lim = 4
+                inline_fmt = "I"
+            pos += entry_sz
             byte_len = _TYPE_SIZES.get(typ, 1) * cnt
-            if byte_len <= 4:
-                raw = struct.pack(endian + "I", val_off)[:byte_len]
-            elif val_off + byte_len <= len(header_bytes):
-                raw = header_bytes[val_off : val_off + byte_len]
+            fmt = _TYPE_FMTS.get(typ)
+            if not fmt or byte_len <= 0:
+                continue
+            if byte_len <= inline_lim:
+                raw = struct.pack(endian + inline_fmt, val_off)[:byte_len]
+            elif val_off >= base_off and (val_off - base_off + byte_len) <= len(hdr_buf):
+                s = val_off - base_off
+                raw = hdr_buf[s : s + byte_len]
+            elif tag in _ON_DEMAND_TAGS and url:
+                raw = _read_bytes_range(val_off, byte_len)
+                if raw is None or len(raw) < byte_len:
+                    continue
             else:
                 continue
-            fmt = _TYPE_FMTS.get(typ)
-            if fmt:
-                vals = struct.unpack(endian + str(cnt) + fmt, raw)
-                tags[tag] = vals if cnt > 1 else vals[0]
+            vals = struct.unpack(endian + str(cnt) + fmt, raw)
+            tags[tag] = vals if cnt > 1 else vals[0]
         ifds.append(tags)
-        next_ifd = struct.unpack(endian + "I", header_bytes[pos : pos + 4])[0]
-        ifd_off = next_ifd
+        if pos + next_sz > len(hdr_buf):
+            break
+        ifd_off = struct.unpack(endian + ("Q" if is_big else "I"), hdr_buf[pos : pos + next_sz])[0]
     return ifds
 
 
@@ -126,7 +205,7 @@ def read_cog_Projected_window(
     eligiendo la pirámide interna óptima que preserve el co-registro espacial sin sobrecarga de red.
     """
     hdr = _http_range_get(url, 0, 32767, timeout=timeout)
-    ifds = _parse_tiff_ifds(hdr)
+    ifds = _parse_tiff_ifds(hdr, url=url, timeout=timeout)
     if not ifds or 33550 not in ifds[0] or 33922 not in ifds[0]:
         return None
 
@@ -174,7 +253,7 @@ def read_cog_Projected_window(
 
     tx0, tx1 = c0_cl // tw, c1_cl // tw
     ty0, ty1 = r0_cl // th, r1_cl // th
-    if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 9:
+    if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 16:
         return None
 
     tiles_across = (w_img + tw - 1) // tw
@@ -322,6 +401,38 @@ def fetch_sentinel2_l2a_cog_cube(
 
         if any(loaded.get(k) is None for k, _, _ in band_specs):
             return None
+
+        # Bandas Red-Edge opcionales (B05, B06) para análisis geobotánico bajo bosque (NDRE)
+        re_assets = [("S2_B5", "rededge1"), ("S2_B6", "rededge2")]
+        if all(ak in assets and str(assets[ak].get("href", "")).startswith("http") for _, ak in re_assets):
+            def _re_worker(sp: Tuple[str, str]) -> Tuple[str, Optional[np.ndarray]]:
+                ok_k, ak = sp
+                ast = assets[ak]
+                try:
+                    raw_re = read_cog_Projected_window(
+                        url=ast["href"], xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax,
+                        out_size=grid_size, target_res_m=target_res_m, is_categorical=False, timeout=4.2,
+                    )
+                    if raw_re is None:
+                        return ok_k, None
+                    rb = (ast.get("raster:bands") or [{}])[0]
+                    sc = float(rb.get("scale", 0.0001))
+                    ro = float(rb.get("offset", 0.0))
+                    nd = float(rb.get("nodata", 0.0))
+                    vdn = np.isfinite(raw_re) & (raw_re != nd) & (raw_re > 0.0)
+                    eo = 0.0 if (boa_already_applied or (ro < -0.05 and np.any(vdn) and float(np.percentile(raw_re[vdn], 10)) < 950.0)) else ro
+                    rf = np.full_like(raw_re, np.nan, dtype=np.float64)
+                    rf[vdn] = raw_re[vdn] * sc + eo
+                    rf[(~np.isfinite(rf)) | (rf <= 0.001) | (rf > 1.05)] = np.nan
+                    return ok_k, np.clip(rf, 0.001, 1.0)
+                except Exception:
+                    return ok_k, None
+
+            with ThreadPoolExecutor(max_workers=2) as re_pool:
+                for rk, rarr in re_pool.map(_re_worker, re_assets):
+                    if rarr is not None:
+                        loaded[rk] = rarr
+
         return {k: v for k, v in loaded.items() if v is not None}
 
     def _compute_bad_mask(d: Dict[str, np.ndarray]) -> np.ndarray:
@@ -375,8 +486,9 @@ def fetch_sentinel2_l2a_cog_cube(
                 clean_2 = ~_compute_bad_mask(sec_data)
                 patch_mask = cloud_or_bad & clean_2
                 if np.any(patch_mask):
-                    for k in ("S2_B2", "S2_B3", "S2_B4", "S2_B8", "S2_B8A", "S2_B11", "S2_B12"):
-                        primary_data[k] = np.where(patch_mask, sec_data[k], primary_data[k])
+                    for k in ("S2_B2", "S2_B3", "S2_B4", "S2_B5", "S2_B6", "S2_B8", "S2_B8A", "S2_B11", "S2_B12"):
+                        if k in primary_data and k in sec_data:
+                            primary_data[k] = np.where(patch_mask, sec_data[k], primary_data[k])
                     primary_data["SCL"] = np.where(patch_mask, sec_data["SCL"], primary_data["SCL"])
                     scenes_composited += 1
                     cloud_or_bad = _compute_bad_mask(primary_data)
@@ -392,7 +504,9 @@ def fetch_sentinel2_l2a_cog_cube(
             np.nan_to_num(primary_data["S2_B2"], nan=0.04),
         ], axis=-1)
 
-        for k in ("S2_B2", "S2_B3", "S2_B4", "S2_B8", "S2_B8A", "S2_B11", "S2_B12"):
+        for k in ("S2_B2", "S2_B3", "S2_B4", "S2_B5", "S2_B6", "S2_B8", "S2_B8A", "S2_B11", "S2_B12"):
+            if k not in primary_data:
+                continue
             arr = primary_data[k].copy()
             arr[cloud_final_mask] = np.nan
             primary_data[k] = arr
@@ -479,3 +593,222 @@ def fetch_copernicus_dem_30m_cog(
     except Exception:
         return None
     return None
+
+
+def _get_pc_sas_token(collection: str, timeout: float = 4.5) -> Optional[str]:
+    """Obtiene y cachea por 25 min el token SAS de Microsoft Planetary Computer."""
+    now = time.monotonic()
+    cached = _SAS_TOKEN_CACHE.get(collection)
+    if cached and (now - cached[0]) < 1500.0:
+        return cached[1]
+    try:
+        req = urllib.request.Request(
+            f"{PLANETARY_COMPUTER_SAS_URL}/{collection}",
+            headers={"User-Agent": "GeoAuV2/2.5"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
+            tok = json.loads(resp.read().decode("utf-8")).get("token")
+            if tok:
+                _SAS_TOKEN_CACHE[collection] = (now, str(tok))
+                return str(tok)
+    except Exception:
+        pass
+    return None
+
+
+def _pc_stac_search(collection: str, bbox_wgs84: List[float], limit: int = 2, timeout: float = 4.5) -> List[Dict[str, Any]]:
+    payload = json.dumps({
+        "collections": [collection],
+        "bbox": bbox_wgs84,
+        "limit": limit,
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            PLANETARY_COMPUTER_STAC_URL,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "GeoAuV2/2.5"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
+            return json.loads(resp.read().decode("utf-8")).get("features") or []
+    except Exception:
+        return []
+
+
+def fetch_jrc_paleochannel_cog(
+    bbox_wgs84: List[float],
+    grid_size: int = 88,
+) -> Optional[Dict[str, Any]]:
+    """
+    Descarga las capas históricas JRC Global Surface Water (1984–2020, 30 m COG) desde Planetary Computer:
+    - `occurrence`: frecuencia histórica de agua superficial (0–100%).
+    - `transitions`: migración fluvial 1984–2020 (clases 3, 6, 8, 9, 10 revelan cauces antiguos abandonados).
+    - `recurrence`: recurrencia estacional multianual.
+    """
+    feats = _pc_stac_search("jrc-gsw", bbox_wgs84, limit=1, timeout=4.5)
+    tok = _get_pc_sas_token("jrc-gsw", timeout=4.0)
+    if not feats or not tok:
+        return None
+
+    feat = feats[0]
+    assets = feat.get("assets") or {}
+    if not all(k in assets for k in ("occurrence", "transitions", "recurrence")):
+        return None
+
+    min_lon, min_lat, max_lon, max_lat = bbox_wgs84
+
+    def _load_jrc(key: str) -> Optional[np.ndarray]:
+        href = f"{assets[key]['href']}?{tok}"
+        try:
+            return read_cog_Projected_window(
+                url=href,
+                xmin=min_lon,
+                ymin=min_lat,
+                xmax=max_lon,
+                ymax=max_lat,
+                out_size=grid_size,
+                target_res_m=0.00025,
+                is_categorical=True,
+                timeout=5.2,
+            )
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        res_map = dict(zip(("occurrence", "transitions", "recurrence"), pool.map(_load_jrc, ("occurrence", "transitions", "recurrence"))))
+
+    occ = res_map.get("occurrence")
+    trn = res_map.get("transitions")
+    rec = res_map.get("recurrence")
+    if occ is None or trn is None or rec is None:
+        return None
+
+    occ_clean = np.where((occ >= 0) & (occ <= 100), occ, 0.0)
+    rec_clean = np.where((rec >= 0) & (rec <= 100), rec, 0.0)
+    trn_int = np.nan_to_num(trn, nan=0.0).round().astype(int)
+
+    active_river = occ_clean >= 78.0
+    lost_river = np.isin(trn_int, [3, 6, 8, 9, 10])
+    pointbar_occ = (occ_clean >= 1.0) & (occ_clean < 78.0)
+
+    paleo_raw = np.where(
+        active_river,
+        0.0,
+        np.where(
+            lost_river,
+            np.maximum(0.88, occ_clean / 85.0),
+            np.where(pointbar_occ, 0.45 + 0.50 * (occ_clean / 78.0), np.clip(rec_clean / 100.0, 0.0, 0.40)),
+        ),
+    )
+    paleo_historical_01 = np.clip(paleo_raw, 0.0, 1.0)
+
+    return {
+        "occurrence": occ_clean,
+        "transitions": trn_int,
+        "recurrence": rec_clean,
+        "active_river": active_river,
+        "lost_river": lost_river,
+        "paleo_historical_01": paleo_historical_01,
+        "active_river_pct": round(100.0 * float(np.mean(active_river)), 2),
+        "paleo_occ_pct": round(100.0 * float(np.mean(pointbar_occ)), 2),
+        "lost_river_pct": round(100.0 * float(np.mean(lost_river)), 2),
+        "tile_id": str(feat.get("id", "jrc-gsw")),
+        "source": "JRC Global Surface Water 1984–2020 (30 m COG)",
+    }
+
+
+def fetch_sentinel1_sar_rtc_cog(
+    bbox_wgs84: List[float],
+    grid_size: int = 88,
+) -> Optional[Dict[str, Any]]:
+    """
+    Descarga bandas Radar SAR Sentinel-1 RTC (VV y VH, 10 m) desde Planetary Computer COG.
+    El radar banda C (5.4 GHz) atraviesa 100% nubes y capta humedad dieléctrica de paleocauces y escarpes bajo dosel.
+    """
+    feats = _pc_stac_search("sentinel-1-rtc", bbox_wgs84, limit=2, timeout=4.5)
+    tok = _get_pc_sas_token("sentinel-1-rtc", timeout=4.0)
+    if not feats or not tok:
+        return None
+
+    feats_sorted = sorted(feats, key=lambda f: str((f.get("properties") or {}).get("datetime", "")), reverse=True)
+    feat = feats_sorted[0]
+    props = feat.get("properties") or {}
+    assets = feat.get("assets") or {}
+    if "vv" not in assets or "vh" not in assets:
+        return None
+
+    epsg_raw = props.get("proj:epsg")
+    if epsg_raw is None and isinstance(props.get("proj:code"), str) and ":" in props["proj:code"]:
+        try:
+            epsg_raw = int(props["proj:code"].split(":")[-1])
+        except Exception:
+            epsg_raw = None
+    if epsg_raw is None:
+        return None
+
+    min_lon, min_lat, max_lon, max_lat = bbox_wgs84
+    roi_width_m = abs(max_lon - min_lon) * 111320.0 * max(math.cos(math.radians(0.5 * (min_lat + max_lat))), 0.1)
+    target_res_m = max(20.0, min(50.0, roi_width_m / max(grid_size, 32)))
+
+    tr = Transformer.from_crs("EPSG:4326", f"EPSG:{int(epsg_raw)}", always_xy=True)
+    xs, ys = zip(
+        tr.transform(min_lon, min_lat),
+        tr.transform(max_lon, min_lat),
+        tr.transform(max_lon, max_lat),
+        tr.transform(min_lon, max_lat),
+    )
+    xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+
+    def _load_sar(pol: str) -> Optional[np.ndarray]:
+        href = f"{assets[pol]['href']}?{tok}"
+        try:
+            return read_cog_Projected_window(
+                url=href,
+                xmin=xmin,
+                ymin=ymin,
+                xmax=xmax,
+                ymax=ymax,
+                out_size=grid_size,
+                target_res_m=target_res_m,
+                is_categorical=False,
+                timeout=5.2,
+            )
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sar_map = dict(zip(("vv", "vh"), pool.map(_load_sar, ("vv", "vh"))))
+
+    vv = sar_map.get("vv")
+    vh = sar_map.get("vh")
+    if vv is None or vh is None:
+        return None
+
+    valid = np.isfinite(vv) & np.isfinite(vh) & (vv > 0) & (vh > 0)
+    if float(np.mean(valid)) < 0.25:
+        return None
+
+    vv_db = 10.0 * np.log10(np.clip(np.where(valid, vv, 0.05), 1e-4, 10.0))
+    vh_db = 10.0 * np.log10(np.clip(np.where(valid, vh, 0.015), 1e-4, 10.0))
+
+    # Contraste polarimétrico (VV - VH) + variación textural en paleocauces húmedos/terrazas bajo bosque
+    pol_diff = vv_db - vh_db
+    low_backscatter = np.clip((-13.5 - vh_db) / 9.0, 0.0, 1.0)
+    local_anom = np.clip(uniform_filter(pol_diff, size=5, mode="nearest") - pol_diff, 0.0, 4.0) / 4.0
+    sar_moisture_01 = np.clip(gaussian_filter(0.60 * low_backscatter + 0.40 * local_anom, sigma=0.7), 0.0, 1.0)
+
+    kx = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=np.float64)
+    ky = np.array([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=np.float64)
+    grad = np.hypot(convolve(vh_db, kx, mode="nearest"), convolve(vh_db, ky, mode="nearest"))
+    p95_g = max(float(np.percentile(grad, 95)), 1e-6)
+    sar_lineament_01 = np.clip(gaussian_filter(grad / p95_g, sigma=0.8), 0.0, 1.0)
+
+    return {
+        "vv_db": vv_db,
+        "vh_db": vh_db,
+        "sar_moisture_01": sar_moisture_01,
+        "sar_lineament_01": sar_lineament_01,
+        "scene_id": str(feat.get("id", "S1_RTC")),
+        "date": str(props.get("datetime", ""))[:10],
+        "source": "Sentinel-1 SAR RTC 10 m (Polarización Dual VV/VH)",
+    }

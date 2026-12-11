@@ -6,7 +6,7 @@ Motor de Índices Espectrales Multisensor, Máscaras Ambientales y Renderizado C
 """
 import base64
 import io
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 import numpy as np
 from PIL import Image
 from scipy.ndimage import binary_erosion
@@ -240,6 +240,9 @@ def compute_all_indices(
     idx["ndvi"] = sdiv(b8 - b4, b8 + b4)
     idx["ndwi"] = sdiv(b3 - b8, b3 + b8)
     idx["ndbi"] = sdiv(b11 - b8, b11 + b8)
+    idx["ndmi"] = sdiv(b8a - b11, b8a + b11)
+    if "S2_B5" in cube:
+        idx["ndre"] = sdiv(b8a - cube["S2_B5"], b8a + cube["S2_B5"])
 
     if sensor_mode in ("multisensor", "sentinel2"):
         idx["s2_feox"] = sdiv(b4, b2)
@@ -683,4 +686,48 @@ def render_subcanopy_corridors_png_b64(
         rgba[active, 1] = np.clip(170 + rel * 65, 0, 255).astype(np.uint8)
         rgba[active, 2] = 240
         rgba[active, 3] = np.clip(95 + rel * 115, 0, 215).astype(np.uint8)
+    return _rgba_to_b64_png(rgba)
+
+
+def render_paleo_subsurface_plasma_png_b64(
+    integrated_01: np.ndarray,
+    active_river_mask: Optional[np.ndarray] = None,
+    roi_polygon_mask: Optional[np.ndarray] = None,
+    upscale_to: int = 320,
+) -> str:
+    """
+    Renderiza en paleta científica Plasma de alto contraste el potencial integrado 5-sensores
+    (superficie SWIR + paleocanales JRC 1984–2020 + terrazas HAND + radar SAR Sentinel-1),
+    separando el cauce activo actual en magenta vibrante de las barras y paleocanales antiguos en oro.
+    """
+    work = integrated_01.copy()
+    if roi_polygon_mask is not None:
+        work = np.where(roi_polygon_mask, work, np.nan)
+
+    val_up, valid = _upscale_scalar_smooth(work, upscale_to=upscale_to)
+    rgba = np.zeros((upscale_to, upscale_to, 4), dtype=np.uint8)
+
+    xp = [0.22, 0.42, 0.58, 0.72, 0.85, 0.96, 1.0]
+    r_st = [59, 126, 200, 245, 250, 252, 255]
+    g_st = [15, 36, 62, 125, 194, 253, 255]
+    b_st = [112, 130, 115, 21, 40, 191, 224]
+
+    active = valid & (val_up >= 0.22)
+    if np.any(active):
+        v = np.clip(val_up[active], 0.22, 1.0)
+        rgba[active, 0] = np.interp(v, xp, r_st).astype(np.uint8)
+        rgba[active, 1] = np.interp(v, xp, g_st).astype(np.uint8)
+        rgba[active, 2] = np.interp(v, xp, b_st).astype(np.uint8)
+        rel = np.clip((v - 0.22) / 0.78, 0.0, 1.0)
+        rgba[active, 3] = np.clip(np.power(rel, 0.55) * 145.0 + 95.0, 95.0, 240.0).astype(np.uint8)
+
+    if active_river_mask is not None and np.any(active_river_mask):
+        riv_f = active_river_mask.astype(np.float64)
+        if roi_polygon_mask is not None:
+            riv_f = np.where(roi_polygon_mask, riv_f, np.nan)
+        riv_up, riv_v = _upscale_scalar_smooth(riv_f, upscale_to=upscale_to)
+        riv_px = riv_v & (riv_up >= 0.48)
+        if np.any(riv_px):
+            rgba[riv_px] = [236, 72, 185, 225]
+
     return _rgba_to_b64_png(rgba)

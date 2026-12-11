@@ -37,6 +37,7 @@ from backend.core.auth_manager import (
     list_users,
     verify_session_token,
 )
+from backend.core.cog_reader import fetch_jrc_paleochannel_cog, fetch_sentinel1_sar_rtc_cog
 from backend.core.gee_exporter import generate_gee_javascript
 from backend.core.indices import (
     INDICES_CATALOG,
@@ -47,6 +48,7 @@ from backend.core.indices import (
     render_categorical_png_b64,
     render_gold_classic_glow_png_b64,
     render_gold_hotspots_png_b64,
+    render_paleo_subsurface_plasma_png_b64,
     render_rgb_composite_b64,
     render_scalar_png_b64,
     render_subcanopy_corridors_png_b64,
@@ -62,11 +64,13 @@ from backend.core.prospectivity import (
     build_geoai_exploration_plan,
     compute_integrated_prospectivity,
     compute_mineral_favorability,
+    compute_subsurface_paleo_prospectivity,
     rasterize_sgc_spatial_fields,
 )
 from backend.core.report_generator import build_standalone_html_report
 from backend.core.structural import (
     analyze_magnetometry_survey,
+    compute_paleo_geomorphology,
     compute_slope_and_lineaments,
     fetch_or_synthesize_dem,
     generate_demo_magnetometry_points,
@@ -363,6 +367,25 @@ def _build_methodology_audit(
             "badge": "Solo Visualización",
             "detail": "Las teselas RGB de 8 bits se emplean exclusivamente como fondo cartográfico visual; jamás alteran la matemática espectral.",
         },
+        {
+            "id": "jrc_gsw",
+            "category": "Paleocanales Históricos (36 años)",
+            "name": "JRC Global Surface Water (1984–2020 · 30 m COG)",
+            "status": "activo" if (prosp_summary.get("subsurface_summary") or {}).get("jrc_available") else "respaldo",
+            "badge": f"{(prosp_summary.get('subsurface_summary') or {}).get('paleo_occ_pct', 0)}% Paleocanal",
+            "detail": (
+                f"Detecta meandros abandonados y migración fluvial histórica "
+                f"(río desaparecido: {(prosp_summary.get('subsurface_summary') or {}).get('lost_river_pct', 0)}%)."
+            ),
+        },
+        {
+            "id": "sentinel1_sar",
+            "category": "Radar Banda C (Penetración Dosel)",
+            "name": "Copernicus Sentinel-1 SAR RTC (VV/VH 10 m)",
+            "status": "activo" if (prosp_summary.get("subsurface_summary") or {}).get("sar_available") else "respaldo",
+            "badge": "Radar VV/VH 10 m",
+            "detail": "Atraviesa 100% nubes y capta humedad dieléctrica de paleocauces y escarpes bajo bosque tropical.",
+        },
     ]
 
     active_equations = []
@@ -625,20 +648,26 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
                 "grade_gt": float(d["grade_gt"]) if d.get("grade_gt") is not None else None,
             })
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    is_marine_quick = (center_lat > 11.55 and center_lon < -71.5) or (center_lon < -78.05 and -2.0 < center_lat < 7.2)
+    with ThreadPoolExecutor(max_workers=5) as pool:
         fut_sgc = pool.submit(SGCService.get_geological_data, bbox, known_occs, req.deposit_model)
         fut_anm = pool.submit(ANMService.get_cadastre_data, bbox)
         fut_dem = pool.submit(fetch_or_synthesize_dem, bbox, grid_size)
+        fut_jrc = None if is_marine_quick else pool.submit(fetch_jrc_paleochannel_cog, bbox, grid_size)
+        fut_sar = None if is_marine_quick else pool.submit(fetch_sentinel1_sar_rtc_cog, bbox, grid_size)
 
         sgc_metrics, sgc_vectors = fut_sgc.result()
         legal_status, anm_vectors = fut_anm.result()
         dem_arr, dem_source = fut_dem.result()
+        jrc_data = fut_jrc.result() if fut_jrc is not None else None
+        sar_data = fut_sar.result() if fut_sar is not None else None
 
     # Solo activar respaldo de control negativo si no hubo litología SGC en modo offline para bogota_control
     has_lito_sgc = bool((sgc_vectors.get("litologia") or {}).get("features"))
     is_neg_ctrl = (req.preset_id == "bogota_control") and (not has_lito_sgc)
 
     slope_deg, lineament_01, structural_stats = compute_slope_and_lineaments(dem_arr, bbox)
+    paleo_geo = compute_paleo_geomorphology(dem_arr, bbox, slope_deg, jrc_data)
 
     cube, diagnostics = build_multisensor_cube(
         bbox=bbox,
@@ -780,11 +809,85 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
         is_open_ocean=is_open_ocean,
     )
 
+    subsurface_01, integrated_all_01, subsurface_summary = compute_subsurface_paleo_prospectivity(
+        prospectivity_surface_01=prospectivity_01,
+        favorability_01=favorability_01,
+        slope_deg=slope_deg,
+        lineament_01=lineament_01,
+        deposit_model=req.deposit_model,
+        sgc_metrics=sgc_metrics,
+        sgc_spatial=sgc_spatial,
+        paleo_geo=paleo_geo,
+        jrc_data=jrc_data,
+        sar_data=sar_data,
+        raw_indices=raw_indices,
+        is_negative_control=is_neg_ctrl,
+        is_open_ocean=is_open_ocean,
+        roi_polygon_mask=roi_polygon_mask,
+        greenfield_mode=req.greenfield_mode,
+        roi_area_ha=roi_area_ha,
+    )
+    prosp_summary["subsurface_summary"] = subsurface_summary
+
+    litho_lbl_str = str(sgc_metrics.get("lithology_class", ""))
+    is_sterile_basin_main = "Lacustre" in litho_lbl_str or "Estéril" in litho_lbl_str
+    if (
+        req.deposit_model in ("auto_dual", "aluvial_placer")
+        and (not is_open_ocean)
+        and (not is_neg_ctrl)
+        and (not is_sterile_basin_main)
+        and subsurface_summary["subsurface_mpi"] >= 52.0
+        and len(targets) < 2
+    ):
+        extra_targets, _, _ = extract_prioritized_targets(
+            prospectivity_01=integrated_all_01,
+            bbox=bbox,
+            threshold=max(0.58, req.target_threshold - 0.04),
+            min_area_ha=req.min_target_area_ha,
+            cluster_labels=cluster_labels,
+            clusters_meta=ml_summary.get("clusters", []),
+            anm_vectors=anm_vectors,
+            is_open_ocean=False,
+        )
+        for et in extra_targets:
+            too_close = any(
+                abs(et["peak_lat"] - t["peak_lat"]) < 0.0016 and abs(et["peak_lon"] - t["peak_lon"]) < 0.0016
+                for t in targets
+            )
+            if not too_close:
+                et["dominant_alteration"] = "Paleocanal Histórico / Terraza Profunda (JRC+HAND+SAR)"
+                targets.append(et)
+        if extra_targets:
+            p_ord = {"P1": 0, "P2": 1, "P3": 2}
+            targets.sort(key=lambda t: (p_ord.get(t["priority_code"], 9), -t["score_max"], -t["score_mean"]))
+            for idx_r, t in enumerate(targets, start=1):
+                t["rank"] = idx_r
+                t["id"] = f"AU-{idx_r:02d}"
+            targets_geojson = {
+                "type": "FeatureCollection",
+                "metadata": targets_geojson.get("metadata", {}),
+                "features": [
+                    {"type": "Feature", "properties": {k: v for k, v in t.items() if k != "geometry"}, "geometry": t["geometry"]}
+                    for t in targets
+                ],
+            }
+
     p1_count = sum(1 for t in targets if t["priority_code"] == "P1")
     free_targets_count = sum(1 for t in targets if t.get("is_free_area", True))
     gv = prosp_summary.get("gold_verdict")
-    if gv and not is_open_ocean and not is_neg_ctrl:
-        if len(targets) > 0:
+    if gv and not is_open_ocean and not is_neg_ctrl and not is_sterile_basin_main:
+        if not gv.get("has_gold_evidence") and subsurface_summary["subsurface_mpi"] >= 54.0:
+            gv["has_gold_evidence"] = True
+            gv["level_code"] = "ALTA" if subsurface_summary["subsurface_mpi"] >= 62.0 else "MODERADA"
+            gv["semaphore_color"] = "#10b981" if gv["level_code"] == "ALTA" else "#f59e0b"
+            gv["headline"] = "✅ POTENCIAL DE SUBSUELO / PALEOCANAL DETECTADO (BAJO BOSQUE)"
+            gv["score_pct"] = round(float(subsurface_summary["subsurface_mpi"]), 1)
+            gv["plain_explanation"] = (
+                f"Aunque el bosque cubre parte de la superficie óptica, el cruce 5-sensores (JRC 1984–2020 + HAND + Radar SAR + SGC) "
+                f"identifica {subsurface_summary['paleochannel_area_ha']} ha de paleocanales o terrazas aluviales profundas "
+                f"(MPI Subsuelo {subsurface_summary['subsurface_mpi']}/100)."
+            )
+        elif len(targets) > 0:
             gv["plain_explanation"] = (
                 f"Se delimitaron {len(targets)} punto(s) crítico(s) de oro 🎯 en el mapa "
                 f"({p1_count} de prioridad máxima P1 y {free_targets_count} en área libre). "
@@ -831,6 +934,11 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
     sil_key = "silice" if "silice" in norm_indices else ("gossan" if "gossan" in norm_indices else "s2_gossan")
 
     raster_overlays = {
+        "paleo_subsurface": render_paleo_subsurface_plasma_png_b64(
+            integrated_all_01,
+            active_river_mask=(jrc_data.get("active_river") if jrc_data is not None else None),
+            roi_polygon_mask=roi_polygon_mask,
+        ),
         "gold_hotspots": render_gold_hotspots_png_b64(prospectivity_01, cutoff=0.36),
         "prospectivity_thermal": render_scalar_png_b64(
             prospectivity_01, cmap_name="thermal_rainbow", alpha_valid=225, transparent_below=0.26
@@ -891,6 +999,10 @@ async def api_analyze(req: AnalysisRequest) -> Dict[str, Any]:
         "wavelengths": SPECTRAL_WAVELENGTHS_UM,
         "bands": spec_bands_grid,
         "prospectivity": _downsample_grid(prospectivity_01, step=2),
+        "subsurface_prospectivity": _downsample_grid(integrated_all_01, step=2),
+        "hand_m": _downsample_grid(paleo_geo["hand_m"], step=2),
+        "jrc_occurrence": _downsample_grid(jrc_data["occurrence"], step=2) if jrc_data is not None else None,
+        "sar_moisture": _downsample_grid(sar_data["sar_moisture_01"], step=2) if sar_data is not None else None,
         "favorability": _downsample_grid(favorability_01, step=2),
         "clay_index": _downsample_grid(norm_indices[clay_key], step=2),
         "feox_index": _downsample_grid(norm_indices[fe_key], step=2),

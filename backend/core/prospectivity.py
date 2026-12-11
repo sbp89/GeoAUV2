@@ -8,7 +8,7 @@ Favorabilidad Mineral Ponderada, Prospectividad Aurífera Integrada y Plan Explo
 - Rechazo automático de cuerpos marinos abiertos (0% potencial aurífero).
 """
 import math
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy.ndimage import distance_transform_edt, gaussian_filter
@@ -744,6 +744,181 @@ def compute_integrated_prospectivity(
         },
     }
     return prosp_grid, summary
+
+
+def compute_subsurface_paleo_prospectivity(
+    prospectivity_surface_01: np.ndarray,
+    favorability_01: np.ndarray,
+    slope_deg: np.ndarray,
+    lineament_01: np.ndarray,
+    deposit_model: str,
+    sgc_metrics: Dict[str, Any],
+    sgc_spatial: Optional[Dict[str, np.ndarray]] = None,
+    paleo_geo: Optional[Dict[str, Any]] = None,
+    jrc_data: Optional[Dict[str, Any]] = None,
+    sar_data: Optional[Dict[str, Any]] = None,
+    raw_indices: Optional[Dict[str, np.ndarray]] = None,
+    is_negative_control: bool = False,
+    is_open_ocean: bool = False,
+    roi_polygon_mask: Optional[np.ndarray] = None,
+    greenfield_mode: bool = False,
+    roi_area_ha: float = 1600.0,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """
+    Calcula el Potencial de Subsuelo, Terrazas Aluviales Antiguas y Paleocanales (5 sensores):
+    - JRC Global Surface Water 1984–2020 (cauces abandonados/migrados y barras de meandro)
+    - Geomorfología Copernicus DEM (HAND + TPI + pendiente fluvial)
+    - Radar SAR Sentinel-1 RTC (VV/VH penetración de nubes y humedad/lineamientos bajo dosel)
+    - Estructuras/Geoquímica/Geofísica SGC + Geobotánica Red-Edge Sentinel-2
+    """
+    h, w = prospectivity_surface_01.shape
+    if deposit_model == "porfido_au_cu":
+        deposit_model = "porfido"
+
+    if is_open_ocean:
+        marine = np.full((h, w), 0.02, dtype=np.float64)
+        return marine, marine.copy(), {
+            "subsurface_mpi": 2.0,
+            "paleochannel_area_ha": 0.0,
+            "lost_river_pct": 0.0,
+            "paleo_occ_pct": 0.0,
+            "active_river_pct": 0.0,
+            "sar_available": False,
+            "jrc_available": False,
+            "hand_mean_m": 0.0,
+            "subsurface_verdict_label": "Mar Abierto / Sin Terrazas",
+        }
+
+    litho_class = str(sgc_metrics.get("lithology_class", "Moderada"))
+    is_sterile_basin = ("Lacustre" in litho_class or "Estéril" in litho_class)
+
+    jrc_paleo = (
+        np.asarray(jrc_data["paleo_historical_01"], dtype=np.float64)
+        if (jrc_data is not None and "paleo_historical_01" in jrc_data)
+        else np.zeros((h, w), dtype=np.float64)
+    )
+    terrace_paleo = (
+        np.asarray(paleo_geo["terrace_paleo_01"], dtype=np.float64)
+        if (paleo_geo is not None and "terrace_paleo_01" in paleo_geo)
+        else np.zeros((h, w), dtype=np.float64)
+    )
+    hand_m = (
+        np.asarray(paleo_geo["hand_m"], dtype=np.float64)
+        if (paleo_geo is not None and "hand_m" in paleo_geo)
+        else np.full((h, w), 15.0, dtype=np.float64)
+    )
+
+    default_lito = float(sgc_metrics.get("lithology_fertility_score", 0.50))
+    fault_prox = sgc_spatial.get("fault_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    fault_inter = sgc_spatial.get("fault_intersection") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    mag_prox = sgc_spatial.get("mag_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    geochem_prox = sgc_spatial.get("geochem_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
+    litho_fert = sgc_spatial.get("litho_fertility") if sgc_spatial else np.full((h, w), default_lito, dtype=np.float64)
+
+    anom_bonus = 0.14 if (sgc_metrics.get("geochemical_anomaly_present") and not greenfield_mode) else 0.0
+    mag_bonus = 0.08 if sgc_metrics.get("magnetic_lineament_count", 0) >= 5 else 0.0
+    sgc_sub = np.clip(
+        0.36 * litho_fert
+        + 0.24 * fault_prox
+        + 0.12 * fault_inter
+        + 0.16 * geochem_prox
+        + 0.12 * mag_prox
+        + anom_bonus
+        + mag_bonus,
+        0.05,
+        1.0,
+    )
+
+    sar_available = bool(sar_data is not None and "sar_moisture_01" in sar_data and "sar_lineament_01" in sar_data)
+    if sar_available and sar_data is not None:
+        sar_sub = np.clip(0.62 * sar_data["sar_moisture_01"] + 0.38 * sar_data["sar_lineament_01"], 0.0, 1.0)
+    else:
+        sar_sub = np.full((h, w), 0.28, dtype=np.float64)
+
+    # Anomalía geobotánica bajo dosel (NDMI / NDRE Red-Edge)
+    geobot_sub = np.zeros((h, w), dtype=np.float64)
+    if raw_indices is not None:
+        ndvi_raw = raw_indices.get("ndvi")
+        veg_ok = np.isfinite(ndvi_raw) & (ndvi_raw > 0.30) if ndvi_raw is not None else np.zeros((h, w), dtype=bool)
+        for gb_key in ("ndre", "ndmi"):
+            arr = raw_indices.get(gb_key)
+            if arr is not None and np.any(np.isfinite(arr) & veg_ok):
+                v_vals = arr[np.isfinite(arr) & veg_ok]
+                if v_vals.size >= 8:
+                    p10, p90 = np.percentile(v_vals, [10, 90])
+                    span = max(float(p90 - p10), 1e-5)
+                    # Stress geobotánico o anomalía de humedad de borde bajo dosel
+                    rel_stress = np.clip((float(p90) - np.nan_to_num(arr, nan=float(p90))) / span, 0.0, 1.0)
+                    geobot_sub = np.maximum(geobot_sub, np.where(veg_ok, rel_stress * 0.85, 0.0))
+
+    sub_hard = np.clip(0.46 * sgc_sub + 0.28 * lineament_01 + 0.16 * sar_sub + 0.10 * geobot_sub, 0.0, 1.0)
+    if deposit_model in ("aluvial_placer", "auto_dual") and not is_sterile_basin:
+        paleo_core = np.maximum(jrc_paleo * 0.96, terrace_paleo * (0.64 + 0.36 * sgc_sub))
+        sub_fluv = np.clip(0.56 * paleo_core + 0.24 * sgc_sub + 0.14 * sar_sub + 0.06 * geobot_sub, 0.0, 1.0)
+        t_slope = np.clip((slope_deg - 9.0) / 5.0, 0.0, 1.0)
+        subsurface_01 = np.clip((1.0 - t_slope) * sub_fluv + t_slope * sub_hard, 0.0, 1.0)
+    else:
+        subsurface_01 = sub_hard
+
+    if is_sterile_basin or is_negative_control:
+        subsurface_01 = np.clip(subsurface_01 * 0.25, 0.0, 0.22)
+
+    surf_valid = np.isfinite(prospectivity_surface_01)
+    integrated_all_01 = np.where(
+        surf_valid,
+        np.maximum(np.nan_to_num(prospectivity_surface_01, nan=0.0), subsurface_01 * 0.92),
+        subsurface_01,
+    )
+
+    if roi_polygon_mask is not None:
+        subsurface_01 = np.where(roi_polygon_mask, subsurface_01, np.nan)
+        integrated_all_01 = np.where(roi_polygon_mask, integrated_all_01, np.nan)
+        dom_mask = roi_polygon_mask
+    else:
+        dom_mask = np.ones((h, w), dtype=bool)
+
+    dom_vals = integrated_all_01[dom_mask & np.isfinite(integrated_all_01)]
+    if dom_vals.size > 0:
+        p95_sub = float(np.percentile(dom_vals, 95))
+        p85_sub = float(np.percentile(dom_vals, 85))
+        sub_mpi = round(float(np.clip((0.60 * p95_sub + 0.40 * p85_sub) * 100.0, 4.0, 96.0)), 2)
+    else:
+        sub_mpi = 4.0
+
+    if is_sterile_basin or is_negative_control:
+        sub_mpi = min(sub_mpi, 22.0)
+
+    total_dom = max(int(np.sum(dom_mask)), 1)
+    paleo_px = int(np.sum(dom_mask & np.isfinite(integrated_all_01) & (integrated_all_01 >= 0.52)))
+    paleochannel_area_ha = round((paleo_px / total_dom) * roi_area_ha, 2)
+    hand_mean_m = round(float(np.mean(hand_m[dom_mask])), 1)
+
+    jrc_available = jrc_data is not None
+    lost_pct = float(jrc_data.get("lost_river_pct", 0.0)) if jrc_data else 0.0
+    paleo_occ_pct = float(jrc_data.get("paleo_occ_pct", 0.0)) if jrc_data else 0.0
+    active_riv_pct = float(jrc_data.get("active_river_pct", 0.0)) if jrc_data else 0.0
+
+    if is_sterile_basin or is_negative_control:
+        verdict_lbl = "Cuenca Lacustre / Sin Potencial de Paleocanal Aurífero"
+    elif lost_pct >= 2.0 or paleo_occ_pct >= 6.0:
+        verdict_lbl = "Paleocanales Históricos JRC (1984–2020) y Terrazas Aluviales Activos"
+    elif sub_mpi >= 55.0:
+        verdict_lbl = "Terraza Fluvial / Corredor Profundo Favorable bajo Cobertura (HAND+SGC+SAR)"
+    else:
+        verdict_lbl = "Potencial de Subsuelo Moderado / Bajo"
+
+    summary = {
+        "subsurface_mpi": sub_mpi,
+        "paleochannel_area_ha": paleochannel_area_ha,
+        "lost_river_pct": lost_pct,
+        "paleo_occ_pct": paleo_occ_pct,
+        "active_river_pct": active_riv_pct,
+        "sar_available": sar_available,
+        "jrc_available": jrc_available,
+        "hand_mean_m": hand_mean_m,
+        "subsurface_verdict_label": verdict_lbl,
+    }
+    return subsurface_01, integrated_all_01, summary
 
 
 def build_geoai_exploration_plan(

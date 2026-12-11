@@ -103,6 +103,11 @@ const MINING_PLACES_DB = [
 ];
 
 const LEGEND_CONFIGS = {
+  paleo_subsurface: {
+    title: "🌋 Paleocanales, Subsuelo y Oro (5 Sensores)",
+    gradient: "linear-gradient(90deg, #3b0f70 0%, #7e2482 28%, #ec48b9 48%, #f57d15 70%, #fac228 86%, #fcfdbf 100%)",
+    ticks: ["Fondo", "Terrazas", "Río JRC", "Paleocanal", "Núcleo Oro"],
+  },
   gold_hotspots: {
     title: "🔥 Escala de Depósitos de Oro",
     gradient: "linear-gradient(90deg, rgba(16,185,129,0.08) 0%, #10b981 26%, #eab308 54%, #f97316 74%, #ef4444 88%, #fde047 100%)",
@@ -265,11 +270,11 @@ function initMap() {
   map.getPane("labelsPane").style.pointerEvents = "none";
 
   cartoLabelsLayer = L.tileLayer(
-    "https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png",
+    "https://mt1.google.com/vt/lyrs=h&x={x}&y={y}&z={z}",
     {
       pane: "labelsPane",
       maxZoom: 20,
-      opacity: 0.94,
+      opacity: 0.95,
     }
   ).addTo(map);
 
@@ -1892,6 +1897,26 @@ function renderSimpleVerdictAndColorScale(data) {
     plainEl.textContent = gv.plain_explanation || prosp.classification_label || "";
   }
 
+  // Píldora Subsuelo & Paleocanales (JRC + HAND + SAR)
+  const subM = prosp.subsurface_summary || {};
+  const subPill = document.getElementById("verdictSubsurfacePill");
+  if (subPill) {
+    if (subM.subsurface_verdict_label) {
+      const sMpi = Number(subM.subsurface_mpi || 0);
+      const sCls = sMpi >= 55 ? "favorable" : (sMpi < 30 ? "desfavorable" : "");
+      const sensorsTag = [
+        subM.jrc_available ? "JRC 1984–2020" : null,
+        "HAND Terrazas",
+        subM.sar_available ? "Radar SAR S1" : null,
+      ].filter(Boolean).join(" + ");
+      subPill.className = `verdict-subpill ${sCls}`;
+      subPill.innerHTML = `🧭 <strong>Subsuelo y Paleocanales (${sensorsTag}):</strong> ${subM.subsurface_verdict_label} · <strong>${subM.paleochannel_area_ha ?? 0} ha</strong> (MPI Subsuelo: ${sMpi.toFixed(0)}%)`;
+      subPill.classList.remove("hidden");
+    } else {
+      subPill.classList.add("hidden");
+    }
+  }
+
   // Píldora Litología SGC y Alerta Ambiental RUNAP
   const sgcM = data.sgc_metrics || {};
   const depModelUsed = data.favorability_info?.deposit_model || "";
@@ -3009,15 +3034,20 @@ function onMapMouseMove(e) {
   document.getElementById("hudElev").textContent = elevVal >= 0 ? `Elev: ${Math.round(elevVal)} msnm` : "Elev: --";
 
   const pVal = pi.prospectivity?.[row]?.[col] ?? -1;
+  const subVal = pi.subsurface_prospectivity?.[row]?.[col] ?? -1;
+  const handVal = pi.hand_m?.[row]?.[col] ?? -1;
+  const jrcOcc = pi.jrc_occurrence?.[row]?.[col] ?? 0;
   const cVal = pi.clay_index?.[row]?.[col] ?? -1;
   const fVal = pi.feox_index?.[row]?.[col] ?? -1;
   const aVal = pi.alluvial_power?.[row]?.[col] ?? 0;
   const nVal = pi.ndvi?.[row]?.[col] ?? -1;
 
-  // Diagnóstico claro bajo el cursor (Modo Simple + Técnico)
+  // Diagnóstico claro bajo el cursor (Modo Simple + Técnico, incluyendo Subsuelo y Paleocanales)
   const vBadge = document.getElementById("hudVerdictBadge");
   const simpleCursorEl = document.getElementById("simpleCursorCard");
   const pPct = pVal >= 0 ? Math.round(pVal * 100) : 0;
+  const sPct = subVal >= 0 ? Math.round(subVal * 100) : 0;
+  const handStr = handVal >= 0 ? `+${Math.round(handVal)} m` : "";
 
   if (pVal >= 0.80) {
     vBadge.className = "verdict-pill core";
@@ -3043,6 +3073,30 @@ function onMapMouseMove(e) {
     if (simpleCursorEl) {
       simpleCursorEl.innerHTML = `🟡 <strong>${pPct}% — Evidencia Media de Oro</strong><br><small>Zona con indicios minerales moderados.</small>`;
     }
+  } else if (jrcOcc >= 78) {
+    vBadge.className = "verdict-pill alluvial";
+    vBadge.textContent = `🌊 CAUCE ACTUAL RÍO (JRC)`;
+    if (simpleCursorEl) {
+      simpleCursorEl.innerHTML = `🌊 <strong>Cauce Activo de Río (JRC ${Math.round(jrcOcc)}%)</strong><br><small>Cuerpo fluvial activo en serie histórica 1984–2020.</small>`;
+    }
+  } else if (jrcOcc >= 1 && jrcOcc < 78 && subVal >= 0.40) {
+    vBadge.className = "verdict-pill halo";
+    vBadge.textContent = `🟡 PALEOCANAL HISTÓRICO (${sPct}%)`;
+    if (simpleCursorEl) {
+      simpleCursorEl.innerHTML = `🟡 <strong>${sPct}% — Paleocanal / Meandro Antiguo</strong><br><small>Agua en ${Math.round(jrcOcc)}% de 1984–2020 · HAND ${handStr}.</small>`;
+    }
+  } else if (subVal >= 0.65) {
+    vBadge.className = "verdict-pill core";
+    vBadge.textContent = `🧭 SUBSUELO ALTO (${sPct}%)`;
+    if (simpleCursorEl) {
+      simpleCursorEl.innerHTML = `🧭 <strong>${sPct}% — Terraza / Corredor bajo Bosque</strong><br><small>HAND ${handStr} · SAR/SGC favorable (sin lectura óptica superficial por vegetación).</small>`;
+    }
+  } else if (subVal >= 0.42) {
+    vBadge.className = "verdict-pill alluvial";
+    vBadge.textContent = `🧭 SUBSUELO MODERADO (${sPct}%)`;
+    if (simpleCursorEl) {
+      simpleCursorEl.innerHTML = `🧭 <strong>${sPct}% — Subsuelo Moderado bajo Dosel</strong><br><small>HAND ${handStr} · Señal estructural/geomorfológica.</small>`;
+    }
   } else if (pVal >= 0.36) {
     vBadge.className = "verdict-pill veg";
     vBadge.textContent = `🟢 BAJA (${pPct}%)`;
@@ -3053,7 +3107,7 @@ function onMapMouseMove(e) {
     vBadge.className = "verdict-pill veg";
     vBadge.textContent = `🌿 BOSQUE (Sin lectura)`;
     if (simpleCursorEl) {
-      simpleCursorEl.innerHTML = `🌿 <strong>Sin Evidencia (Vegetación Densa)</strong><br><small>El dosel vegetal cubre el suelo o la roca.</small>`;
+      simpleCursorEl.innerHTML = `🌿 <strong>Sin Evidencia (Vegetación Densa)</strong><br><small>El dosel vegetal cubre el suelo sin anomalía profunda relevante.</small>`;
     }
   } else {
     vBadge.className = "verdict-pill neutral";
@@ -3065,8 +3119,8 @@ function onMapMouseMove(e) {
 
   document.getElementById("hudReadout").innerHTML = `
     <span>Oro: <b>${pVal >= 0 ? Math.round(pVal * 100) + "%" : "--"}</b></span>
+    <span>Subsuelo: <b>${subVal >= 0 ? sPct + "%" : "--"}</b></span>
     <span>Arcilla: <b>${cVal >= 0 ? cVal.toFixed(2) : "Mask"}</b></span>
-    <span>FeOx: <b>${fVal >= 0 ? fVal.toFixed(2) : "Mask"}</b></span>
     <span>Aluvial: <b>${aVal > 0.05 ? Math.round(aVal * 100) + "%" : "0%"}</b></span>
   `;
 
@@ -3081,9 +3135,13 @@ function onMapMouseMove(e) {
     else if (pVal >= 0.68) shMsg.textContent = "Veta o concentración aurífera probable";
     else if (aVal >= 0.45) shMsg.textContent = "Cauce o terraza fluvial favorable para oro";
     else if (pVal >= 0.55) shMsg.textContent = "Indicios minerales moderados en superficie";
+    else if (jrcOcc >= 78) shMsg.textContent = "Cauce activo del río (JRC 1984–2020)";
+    else if (jrcOcc >= 1 && jrcOcc < 78 && subVal >= 0.40) shMsg.textContent = `Paleocanal histórico (agua en ${Math.round(jrcOcc)}% de 1984–2020 · HAND ${handStr})`;
+    else if (subVal >= 0.65) shMsg.textContent = `Terraza/Corredor favorable bajo bosque (HAND ${handStr} · SAR/SGC)`;
+    else if (subVal >= 0.42) shMsg.textContent = `Subsuelo moderado bajo vegetación (HAND ${handStr})`;
     else if (pVal >= 0.36) shMsg.textContent = "Indicio mineral débil de transición";
-    else if (nVal >= 0.48) shMsg.textContent = "Cubierto por vegetación densa (sin lectura óptica directa)";
-    else shMsg.textContent = "Sin señales significativas de alteración o placer";
+    else if (nVal >= 0.48) shMsg.textContent = "Cubierto por vegetación densa sin anomalía de subsuelo";
+    else shMsg.textContent = "Sin señales significativas de alteración o paleocanal";
     const elevTxt = elevVal >= 0 ? ` · ${Math.round(elevVal)} msnm` : "";
     shCoords.textContent = `${lat.toFixed(4)}, ${lng.toFixed(4)}${elevTxt}`;
   }

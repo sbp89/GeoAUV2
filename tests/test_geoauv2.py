@@ -229,7 +229,7 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         r_health = self.client.get("/api/health")
         self.assertEqual(r_health.status_code, 200)
         self.assertEqual(r_health.json()["system"], "GeoAuV2")
-        self.assertEqual(r_health.json()["version"], "2.4.2")
+        self.assertEqual(r_health.json()["version"], "2.5.0")
 
         r_cat = self.client.get("/api/catalog")
         self.assertEqual(r_cat.status_code, 200)
@@ -482,6 +482,67 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         self.assertTrue(d_eb["prospectivity_summary"]["gold_verdict"]["has_gold_evidence"])
         self.assertGreaterEqual(len(d_eb["targets"]), 1)
         self.assertGreaterEqual(d_eb["sgc_metrics"]["lithology_fertility_score"], 0.80)
+
+    def test_v25_paleochannels_jrc_sar_hand_caucasia_and_deep_mine(self) -> None:
+        # 1. Caucasia-Cáceres: detección histórica de paleocanales JRC + HAND + SAR + capa Plasma
+        r_cau = self.client.post("/api/analyze", json={
+            "lat": 7.9450,
+            "lon": -75.2050,
+            "roi_size_km": 3.0,
+            "deposit_model": "auto_dual",
+            "ndvi_threshold": 0.50,
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_cau.status_code, 200)
+        d_cau = r_cau.json()
+        self.assertIn("paleo_subsurface", d_cau["raster_overlays"])
+        sub_cau = d_cau["prospectivity_summary"].get("subsurface_summary") or {}
+        self.assertTrue(sub_cau.get("jrc_available"))
+        self.assertTrue(sub_cau.get("lost_river_pct", 0.0) > 5.0 or sub_cau.get("paleo_occ_pct", 0.0) > 10.0)
+        self.assertGreaterEqual(sub_cau.get("subsurface_mpi", 0.0), 60.0)
+        self.assertTrue(d_cau["prospectivity_summary"]["gold_verdict"]["has_gold_evidence"])
+        self.assertGreaterEqual(len(d_cau["targets"]), 1)
+
+        # 2. Operación minera activa del usuario (~35m bajo terraza aluvial, cubierta por bosque en 7.4118, -75.3006)
+        r_mine = self.client.post("/api/analyze", json={
+            "lat": 7.4118,
+            "lon": -75.3006,
+            "roi_size_km": 2.0,
+            "deposit_model": "auto_dual",
+            "ndvi_threshold": 0.50,
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_mine.status_code, 200)
+        d_mine = r_mine.json()
+        pi = d_mine["pixel_inspector"]
+        mid = pi["grid_size"] // 2
+        self.assertIsNotNone(pi.get("subsurface_prospectivity"))
+        self.assertIsNotNone(pi.get("hand_m"))
+        self.assertGreaterEqual(float(pi["subsurface_prospectivity"][mid][mid]), 0.50)
+        self.assertLessEqual(float(pi["hand_m"][mid][mid]), 16.0)
+        self.assertTrue(d_mine["prospectivity_summary"]["gold_verdict"]["has_gold_evidence"])
+        self.assertGreaterEqual(len(d_mine["targets"]), 1)
+
+        # 3. Control negativo Bogotá en auto_dual: tanto superficie como subsuelo deben mantenerse sin falsos positivos
+        r_bog = self.client.post("/api/analyze", json={
+            "preset_id": "bogota_control",
+            "lat": 4.7500,
+            "lon": -74.1200,
+            "roi_size_km": 4.0,
+            "deposit_model": "auto_dual",
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_bog.status_code, 200)
+        d_bog = r_bog.json()
+        self.assertFalse(d_bog["prospectivity_summary"]["gold_verdict"]["has_gold_evidence"])
+        self.assertLess(d_bog["prospectivity_summary"]["subsurface_summary"]["subsurface_mpi"], 32.0)
+        self.assertEqual(len(d_bog["targets"]), 0)
+
+        # 4. HTML raíz incluye controles v2.5.0
+        r_root = self.client.get("/")
+        self.assertEqual(r_root.status_code, 200)
+        self.assertIn("verdictSubsurfacePill", r_root.text)
+        self.assertIn("paleo_subsurface", r_root.text)
 
     def test_auth_login_and_user_creation_lifecycle(self) -> None:
         # 1. Sin token debe rechazar acceso a /api/auth/me y /api/auth/users

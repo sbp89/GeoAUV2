@@ -11,9 +11,9 @@ import json
 import math
 import ssl
 import urllib.request
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
-from scipy.ndimage import convolve, gaussian_filter, label as nd_label, uniform_filter
+from scipy.ndimage import convolve, distance_transform_edt, gaussian_filter, label as nd_label, uniform_filter
 
 from backend.config import OPEN_ELEVATION_URL
 from backend.core.cog_reader import fetch_copernicus_dem_30m_cog
@@ -143,6 +143,73 @@ def compute_slope_and_lineaments(
         "pixel_size_ns_m": round(dy_m, 1),
     }
     return slope_deg, lineament_01, stats
+
+
+def compute_paleo_geomorphology(
+    dem: np.ndarray,
+    bbox: List[float],
+    slope_deg: np.ndarray,
+    jrc_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Calcula métricas geomorfológicas 3D para terrazas aluviales antiguas y paleocanales enterrados:
+    - `hand_m`: Altura sobre el drenaje más cercano (Height Above Nearest Drainage) en metros reales.
+    - `tpi_m`: Índice de Posición Topográfica local.
+    - `terrace_paleo_01`: Potencial geomorfológico de terraza/paleocanal (pico 1.5–18 m sobre el río).
+    """
+    min_lon, min_lat, max_lon, max_lat = bbox
+    h, w = dem.shape
+    mean_lat = 0.5 * (min_lat + max_lat)
+    dy_m = max(abs(max_lat - min_lat) * 111320.0 / max(h - 1, 1), 1.0)
+    dx_m = max(abs(max_lon - min_lon) * 111320.0 * max(math.cos(math.radians(mean_lat)), 0.05) / max(w - 1, 1), 1.0)
+    px_m = 0.5 * (dx_m + dy_m)
+
+    drainage_mask = np.zeros((h, w), dtype=bool)
+    has_river_ref = False
+    if jrc_data is not None:
+        j_act = jrc_data.get("active_river")
+        j_occ = jrc_data.get("occurrence")
+        if j_act is not None and int(np.sum(j_act)) >= 6:
+            drainage_mask = np.asarray(j_act, dtype=bool)
+            has_river_ref = True
+        elif j_occ is not None and int(np.sum(j_occ >= 25.0)) >= 6:
+            drainage_mask = np.asarray(j_occ >= 25.0, dtype=bool)
+            has_river_ref = True
+
+    if not has_river_ref:
+        p8 = float(np.percentile(dem, 8))
+        drainage_mask = (dem <= p8) & (slope_deg < 5.0)
+        if not np.any(drainage_mask):
+            drainage_mask = dem <= float(np.percentile(dem, 5))
+
+    dist_px, nearest_idx = distance_transform_edt(~drainage_mask, return_indices=True)
+    nearest_elev = dem[nearest_idx[0], nearest_idx[1]]
+    hand_m = np.maximum(dem - nearest_elev, 0.0)
+    dist_to_drainage_m = dist_px * px_m
+    tpi_m = dem - uniform_filter(dem, size=9, mode="nearest")
+
+    # Terrazas auríferas enterradas típicas: 1.5–18 m sobre el nivel base del río, suavizando hasta 34 m
+    in_terrace = (hand_m >= 0.4) & (hand_m <= 45.0) & (~drainage_mask)
+    hand_score = np.where(
+        drainage_mask,
+        0.15,
+        np.where(in_terrace, np.exp(-((hand_m - 8.0) / 14.0) ** 2), 0.0),
+    )
+    flat_score = np.clip(1.0 - (slope_deg / 11.5), 0.0, 1.0)
+    prox_score = np.exp(-dist_to_drainage_m / 1150.0)
+    tpi_score = np.clip(0.55 - tpi_m / 25.0, 0.15, 1.0)
+
+    terrace_raw = hand_score * (0.45 * flat_score + 0.35 * prox_score + 0.20 * tpi_score)
+    terrace_paleo_01 = np.clip(gaussian_filter(terrace_raw, sigma=0.7), 0.0, 1.0)
+
+    return {
+        "hand_m": hand_m,
+        "tpi_m": tpi_m,
+        "dist_to_drainage_m": dist_to_drainage_m,
+        "terrace_paleo_01": terrace_paleo_01,
+        "drainage_mask": drainage_mask,
+        "has_fluvial_valley": bool(has_river_ref),
+    }
 
 
 def generate_demo_magnetometry_points(center_lat: float, center_lon: float) -> List[Dict[str, Any]]:
