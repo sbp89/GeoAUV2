@@ -163,6 +163,7 @@ let cartoLabelsLayer = null;
 let townLabelsGroup = null;
 let roiLayer = null;
 let centerCrosshair = null;
+let deviceGpsMarker = null;
 let rasterOverlay = null;
 let targetsLayerGroup;
 let fallasLayerGroup;
@@ -254,16 +255,86 @@ document.addEventListener("DOMContentLoaded", async () => {
   await checkAuthAndBoot();
 });
 
+async function resolveInitialDeviceLocation(timeoutMs = 7500) {
+  if (!navigator.geolocation) return null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const guard = setTimeout(() => done(null), timeoutMs + 300);
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          clearTimeout(guard);
+          done({
+            lat: Number(pos.coords.latitude.toFixed(6)),
+            lon: Number(pos.coords.longitude.toFixed(6)),
+          });
+        },
+        () => {
+          clearTimeout(guard);
+          done(null);
+        },
+        { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: 300000 }
+      );
+    } catch (_) {
+      clearTimeout(guard);
+      done(null);
+    }
+  });
+}
+
+function markDeviceGpsOnMap(lat, lon) {
+  if (!map || !Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  if (deviceGpsMarker) map.removeLayer(deviceGpsMarker);
+  const icon = L.divIcon({
+    className: "",
+    html: '<div class="device-gps-dot-wrap"><span class="device-gps-pulse"></span><span class="device-gps-dot"></span></div>',
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
+  });
+  deviceGpsMarker = L.marker([lat, lon], { icon, zIndexOffset: 900 })
+    .bindTooltip("📍 Tu ubicación GPS del dispositivo")
+    .addTo(map);
+}
+
 async function startGeoAuWorkspace() {
   if (state.appInitialized) {
     map.invalidateSize();
     return;
   }
   state.appInitialized = true;
+  const [, , devicePos] = await Promise.all([
+    checkHealth(),
+    loadCatalog(),
+    resolveInitialDeviceLocation(7500),
+  ]);
+  if (devicePos) {
+    document.getElementById("inpLat").value = devicePos.lat.toFixed(5);
+    document.getElementById("inpLon").value = devicePos.lon.toFixed(5);
+    document.getElementById("inpDepositModel").value = "auto_dual";
+    document.getElementById("inpDepositModelQuick").value = "auto_dual";
+    updateDepositDescription();
+    const hint = document.getElementById("simpleCoordsHint");
+    if (hint) {
+      hint.textContent = `GPS del dispositivo: ${devicePos.lat.toFixed(4)}, ${devicePos.lon.toFixed(4)} (clic en mapa para mover)`;
+    }
+    const mLbl = document.getElementById("mobileSearchLabel");
+    if (mLbl) {
+      mLbl.textContent = `📍 ${devicePos.lat.toFixed(4)}, ${devicePos.lon.toFixed(4)}`;
+      mLbl.classList.add("has-value");
+    }
+    map.setView([devicePos.lat, devicePos.lon], 14);
+    markDeviceGpsOnMap(devicePos.lat, devicePos.lon);
+  } else {
+    showToast("Sin permiso GPS activo: mostrando zona base. Use 📍 Mi GPS o busque cualquier coordenada.");
+  }
   updateDmsTelemetry();
-  await Promise.all([checkHealth(), loadCatalog()]);
   syncSimpleSelectorsFromTechnical();
-  await runPipeline();
+  await runPipeline(devicePos ? "Mi Ubicación GPS" : null);
   await runMagnetometry(true);
   setTimeout(() => map.invalidateSize(), 120);
 }
@@ -480,7 +551,21 @@ function bindUIEvents() {
     }
   });
 
-  document.getElementById("btnSimpleRun")?.addEventListener("click", () => {
+  document.getElementById("btnSimpleRun")?.addEventListener("click", async () => {
+    const qVal = (document.getElementById("inpSimpleSearch")?.value || "").trim();
+    if (qVal) {
+      const parsed = await resolveCoordinateQueryAsync(qVal);
+      if (parsed) {
+        const curLat = Number(document.getElementById("inpLat").value);
+        const curLon = Number(document.getElementById("inpLon").value);
+        if (Math.abs(parsed.lat - curLat) > 0.0004 || Math.abs(parsed.lon - curLon) > 0.0004) {
+          clearCustomPolygon();
+          setSimpleAreaMode("square");
+          jumpToLocation(parsed.lat, parsed.lon, `Coordenada ${parsed.format}`, null, true);
+          return;
+        }
+      }
+    }
     if (window.innerWidth <= 960) switchMobileView("map");
     runPipeline();
   });
@@ -616,6 +701,9 @@ function bindUIEvents() {
       (pos) => {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lon = Number(pos.coords.longitude.toFixed(6));
+        clearCustomPolygon();
+        setSimpleAreaMode("square");
+        markDeviceGpsOnMap(lat, lon);
         jumpToLocation(lat, lon, "Mi Ubicación GPS", null, true);
       },
       (err) => {
@@ -1481,13 +1569,57 @@ function toggleSimpleExpertMode(forceSimple = null) {
 /* ============================================================================
    3. Buscador Inteligente de Lugares y Conversor Decimal <-> GMS (DMS)
    ============================================================================ */
+function renderCoordinateSearchDropdown(coord, dd, inp) {
+  const dmsTxt = `${decimalToDms(coord.lat, true)} ${decimalToDms(coord.lon, false)}`;
+  const fmtLbl = escapeHtmlStr(coord.format || "Coordenada GPS");
+  const detTxt = coord.detail ? ` · ${escapeHtmlStr(coord.detail)}` : "";
+  dd.innerHTML = `<div class="search-item" data-lat="${coord.lat}" data-lon="${coord.lon}" data-name="${coord.lat.toFixed(5)}, ${coord.lon.toFixed(5)}">
+    <div><strong>📍 Coordenada (${fmtLbl})</strong><br><small>${coord.lat.toFixed(6)}, ${coord.lon.toFixed(6)} · ${dmsTxt}${detTxt}</small></div>
+    <span class="pill">Analizar</span>
+  </div>`;
+  dd.classList.remove("hidden");
+  attachSearchItemClicks(dd, inp);
+}
+
+function looksLikeProjectedCoordinateQuery(q) {
+  if (/(?:epsg|magna|sirgas|ctm12|3116|9377|utm)/i.test(q)) return true;
+  const nums = q.replace(/\.(?=\d{3}(?:\D|$))/g, "").match(/\d{6,9}/g);
+  return Boolean(nums && nums.length >= 2 && !/[°º'"]/.test(q));
+}
+
+async function resolveCoordinateQueryAsync(rawText) {
+  const localCoord = tryParseCoordinatePair(rawText);
+  if (localCoord) return localCoord;
+  const q = (rawText || "").trim();
+  if (!q || !looksLikeProjectedCoordinateQuery(q)) return null;
+  try {
+    const r = await fetch(`/api/parse-coordinates?q=${encodeURIComponent(q)}`);
+    if (!r.ok) return null;
+    const out = await r.json();
+    if (out && out.found && Number.isFinite(Number(out.lat)) && Number.isFinite(Number(out.lon))) {
+      return {
+        lat: Number(out.lat),
+        lon: Number(out.lon),
+        format: out.format || "Proyectada",
+        detail: out.detail || "",
+      };
+    }
+  } catch (_) {
+    /* silencioso */
+  }
+  return null;
+}
+
 function attachPlaceSearchInput(inpId, ddId) {
   const inp = document.getElementById(inpId);
   const dd = document.getElementById(ddId);
   if (!inp || !dd) return;
 
+  let projTimer = null;
+
   inp.addEventListener("input", () => {
     const q = inp.value.trim();
+    clearTimeout(projTimer);
     if (q.length < 2) {
       dd.classList.add("hidden");
       return;
@@ -1495,12 +1627,17 @@ function attachPlaceSearchInput(inpId, ddId) {
 
     const coord = tryParseCoordinatePair(q);
     if (coord) {
-      dd.innerHTML = `<div class="search-item" data-lat="${coord.lat}" data-lon="${coord.lon}" data-name="Coordenada GPS">
-        <div><strong>📍 Ir a Coordenada Exacta</strong><br><small>${coord.lat.toFixed(6)}, ${coord.lon.toFixed(6)}</small></div>
-        <span class="pill">Analizar</span>
-      </div>`;
-      dd.classList.remove("hidden");
-      attachSearchItemClicks(dd, inp);
+      renderCoordinateSearchDropdown(coord, dd, inp);
+      return;
+    }
+
+    if (looksLikeProjectedCoordinateQuery(q)) {
+      projTimer = setTimeout(async () => {
+        const resolved = await resolveCoordinateQueryAsync(q);
+        if (resolved && inp.value.trim() === q) {
+          renderCoordinateSearchDropdown(resolved, dd, inp);
+        }
+      }, 220);
       return;
     }
 
@@ -1532,10 +1669,21 @@ function attachPlaceSearchInput(inpId, ddId) {
     }, 340);
   });
 
-  inp.addEventListener("keydown", (e) => {
+  inp.addEventListener("keydown", async (e) => {
     if (e.key === "Enter") {
+      e.preventDefault();
       const first = dd.querySelector(".search-item");
-      if (first) first.click();
+      if (first) {
+        first.click();
+        return;
+      }
+      const coord = await resolveCoordinateQueryAsync(inp.value.trim());
+      if (coord) {
+        dd.classList.add("hidden");
+        clearCustomPolygon();
+        setSimpleAreaMode("square");
+        jumpToLocation(coord.lat, coord.lon, `${coord.lat.toFixed(5)}, ${coord.lon.toFixed(5)}`, null, true);
+      }
     }
   });
 
@@ -1616,29 +1764,208 @@ function jumpToLocation(lat, lon, labelName, modelOverride, autoRun = true) {
   }
 }
 
+function utmToLatLon(zone, isNorth, easting, northing) {
+  if (!Number.isFinite(zone) || zone < 1 || zone > 60) return null;
+  if (!Number.isFinite(easting) || !Number.isFinite(northing)) return null;
+  const a = 6378137.0;
+  const f = 1 / 298.257223563;
+  const e2 = 2 * f - f * f;
+  const ePrime2 = e2 / (1 - e2);
+  const k0 = 0.9996;
+  const x = easting - 500000.0;
+  const y = isNorth ? northing : northing - 10000000.0;
+  const lon0 = ((zone - 1) * 6 - 180 + 3) * (Math.PI / 180);
+
+  const M = y / k0;
+  const mu = M / (a * (1 - e2 / 4 - (3 * e2 * e2) / 64 - (5 * e2 * e2 * e2) / 256));
+  const e1 = (1 - Math.sqrt(1 - e2)) / (1 + Math.sqrt(1 - e2));
+  const phi1 =
+    mu +
+    ((3 * e1) / 2 - (27 * Math.pow(e1, 3)) / 32) * Math.sin(2 * mu) +
+    ((21 * e1 * e1) / 16 - (55 * Math.pow(e1, 4)) / 32) * Math.sin(4 * mu) +
+    ((151 * Math.pow(e1, 3)) / 96) * Math.sin(6 * mu) +
+    ((1097 * Math.pow(e1, 4)) / 512) * Math.sin(8 * mu);
+
+  const sinP = Math.sin(phi1);
+  const cosP = Math.cos(phi1);
+  const tanP = Math.tan(phi1);
+  const N1 = a / Math.sqrt(1 - e2 * sinP * sinP);
+  const T1 = tanP * tanP;
+  const C1 = ePrime2 * cosP * cosP;
+  const R1 = (a * (1 - e2)) / Math.pow(1 - e2 * sinP * sinP, 1.5);
+  const D = x / (N1 * k0);
+
+  const latRad =
+    phi1 -
+    ((N1 * tanP) / R1) *
+      ((D * D) / 2 -
+        ((5 + 3 * T1 + 10 * C1 - 4 * C1 * C1 - 9 * ePrime2) * Math.pow(D, 4)) / 24 +
+        ((61 + 90 * T1 + 298 * C1 + 45 * T1 * T1 - 252 * ePrime2 - 3 * C1 * C1) * Math.pow(D, 6)) / 720);
+
+  const lonRad =
+    lon0 +
+    (D -
+      ((1 + 2 * T1 + C1) * Math.pow(D, 3)) / 6 +
+      ((5 - 2 * C1 + 28 * T1 - 3 * C1 * C1 + 8 * ePrime2 + 24 * T1 * T1) * Math.pow(D, 5)) / 120) /
+      cosP;
+
+  const lat = (latRad * 180) / Math.PI;
+  const lon = (lonRad * 180) / Math.PI;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
+}
+
+function cleanNumericCoordToken(raw) {
+  let s = String(raw || "").trim().replace(/\s+/g, "");
+  if (!s) return NaN;
+  if (/^-?\d{1,3}(?:\.\d{3})+$/.test(s)) s = s.replace(/\./g, "");
+  else if (/^-?\d{1,3}(?:,\d{3})+$/.test(s)) s = s.replace(/,/g, "");
+  else if (s.includes(",") && !s.includes(".")) s = s.replace(",", ".");
+  else if (s.includes(",") && s.includes(".")) s = s.replace(/,/g, "");
+  return Number(s);
+}
+
 function tryParseCoordinatePair(str) {
-  if (!str) return null;
-  // Formato decimal simple: "7.0792, -74.6988" o "7.0792 -74.6988"
-  const decMatch = str.trim().match(/^(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)$/);
-  if (decMatch) {
-    const la = Number(decMatch[1]);
-    const lo = Number(decMatch[2]);
-    if (Math.abs(la) <= 90 && Math.abs(lo) <= 180) return { lat: la, lon: lo };
+  if (!str || typeof str !== "string") return null;
+  const text = str.trim();
+  if (text.length < 5) return null;
+
+  // 1. Enlaces Google Maps / OSM / geo:
+  const urlPatterns = [
+    ["Google Maps", /@(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/i],
+    ["Google Maps", /[?&](?:q|ll|query|center)=(-?\d{1,2}\.\d+)\s*(?:,|%2C)\s*(-?\d{1,3}\.\d+)/i],
+    ["OpenStreetMap", /#map=\d+\/(-?\d{1,2}\.\d+)\/(-?\d{1,3}\.\d+)/i],
+    ["Geo URI", /^geo:\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/i],
+  ];
+  for (const [fmt, rx] of urlPatterns) {
+    const m = text.match(rx);
+    if (m) {
+      const la = Number(m[1]);
+      const lo = Number(m[2]);
+      if (Math.abs(la) <= 90 && Math.abs(lo) <= 180) {
+        return { lat: Number(la.toFixed(6)), lon: Number(lo.toFixed(6)), format: fmt };
+      }
+    }
   }
-  // Formato GMS: 7°04'45"N 74°41'55"W
-  const dmsRegex = /(\d{1,3})[°º\s]+(\d{1,2})['’\s]+(\d{1,2}(?:\.\d+)?)["”\s]*([NSEWO])/gi;
-  const parts = [...str.matchAll(dmsRegex)];
-  if (parts.length >= 2) {
-    const toDec = (m) => {
-      let v = Number(m[1]) + Number(m[2]) / 60 + Number(m[3]) / 3600;
-      const hem = m[4].toUpperCase();
-      if (hem === "S" || hem === "W" || hem === "O") v = -v;
-      return v;
-    };
-    const la = toDec(parts[0]);
-    const lo = toDec(parts[1]);
-    if (Math.abs(la) <= 90 && Math.abs(lo) <= 180) return { lat: la, lon: lo };
+
+  // 2. UTM WGS84: "18N 533200 782500", "18P 533200E 782500N", "UTM 18N E:533200 N:782500"
+  const mUtm = text.match(
+    /(?:utm\s*)?(\d{1,2})\s*([C-HJ-NP-X])\b(?:\s*(?:m|metros|zone|zona))?[\s,:;/]+(?:([EN])\s*[:=]?\s*)?([\d.,]+)\s*([EN])?[\s,;/]+(?:([EN])\s*[:=]?\s*)?([\d.,]+)\s*([EN])?/i
+  );
+  if (mUtm) {
+    const zone = Number(mUtm[1]);
+    const band = mUtm[2].toUpperCase();
+    const v1 = cleanNumericCoordToken(mUtm[4]);
+    const v2 = cleanNumericCoordToken(mUtm[7]);
+    const lbl1 = (mUtm[3] || mUtm[5] || "").toUpperCase().slice(0, 1);
+    const lbl2 = (mUtm[6] || mUtm[8] || "").toUpperCase().slice(0, 1);
+    if (zone >= 1 && zone <= 60 && Number.isFinite(v1) && Number.isFinite(v2)) {
+      const swap = lbl1 === "N" || lbl2 === "E";
+      const easting = swap ? v2 : v1;
+      const northing = swap ? v1 : v2;
+      const isNorth = band === "N" ? true : (band === "S" ? false : band >= "N");
+      if (easting >= 100000 && easting <= 950000 && northing >= 0 && northing <= 10000000) {
+        const conv = utmToLatLon(zone, isNorth, easting, northing);
+        if (conv) return { ...conv, format: `UTM ${zone}${band}`, detail: `E=${Math.round(easting)}, N=${Math.round(northing)}` };
+      }
+    }
   }
+
+  // 3. GMS / DMS: 7°04'45"N 74°41'55"W, N 7 04 45 W 74 41 55, etc.
+  const dmsRegex = /(?:([NSEWO])\s*)?(-?\d{1,3})\s*[°º\s:]+\s*(\d{1,2})\s*['’`\s:]+\s*(\d{1,2}(?:[.,]\d+)?)\s*(?:["”″]\s*)?([NSEWO])?/gi;
+  const dmsParts = [...text.matchAll(dmsRegex)];
+  if (dmsParts.length >= 2) {
+    const vals = [];
+    let validDms = true;
+    for (const m of dmsParts.slice(0, 2)) {
+      const hem = (m[1] || m[5] || "").toUpperCase();
+      const deg = Number(m[2]);
+      const mins = Number(m[3]);
+      const secs = Number(m[4].replace(",", "."));
+      if (mins >= 60 || secs >= 60) {
+        validDms = false;
+        break;
+      }
+      const sign = deg < 0 || hem === "S" || hem === "W" || hem === "O" ? -1 : 1;
+      vals.push({ dec: sign * (Math.abs(deg) + mins / 60 + secs / 3600), hem });
+    }
+    if (validDms && vals.length === 2) {
+      const [p1, p2] = vals;
+      const swap = ["E", "W", "O"].includes(p1.hem) || ["N", "S"].includes(p2.hem);
+      const lat = swap ? p2.dec : p1.dec;
+      const lon = swap ? p1.dec : p2.dec;
+      if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+        return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)), format: "GMS (DMS)" };
+      }
+    }
+  }
+
+  // 4. Grados y Minutos Decimales (DDM): 7° 04.752' N, 74° 41.928' W
+  const ddmRegex = /(?:([NSEWO])\s*)?(-?\d{1,3})\s*[°º\s:]+\s*(\d{1,2}(?:[.,]\d+)?)\s*['’`]?\s*([NSEWO])?/gi;
+  const ddmParts = [...text.matchAll(ddmRegex)];
+  if (ddmParts.length >= 2 && /[°º'’`NSEWO]/i.test(text)) {
+    const vals = [];
+    let validDdm = true;
+    for (const m of ddmParts.slice(0, 2)) {
+      const hem = (m[1] || m[4] || "").toUpperCase();
+      const deg = Number(m[2]);
+      const mins = Number(m[3].replace(",", "."));
+      if (mins >= 60) {
+        validDdm = false;
+        break;
+      }
+      const sign = deg < 0 || hem === "S" || hem === "W" || hem === "O" ? -1 : 1;
+      vals.push({ dec: sign * (Math.abs(deg) + mins / 60), hem });
+    }
+    if (validDdm && vals.length === 2) {
+      const [p1, p2] = vals;
+      const swap = ["E", "W", "O"].includes(p1.hem) || ["N", "S"].includes(p2.hem);
+      const lat = swap ? p2.dec : p1.dec;
+      const lon = swap ? p1.dec : p2.dec;
+      if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+        return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)), format: "DDM" };
+      }
+    }
+  }
+
+  // 5A. Grados Decimales con coma: "7,945; -75,205" o "7,945 -75,205"
+  const mComma = text.match(
+    /^\s*(?:lat(?:itud)?\s*[:=]?\s*)?([NSEWO])?\s*(-?\d{1,3},\d+)\s*[°º]?\s*([NSEWO])?\s*[;/\s]+\s*(?:lon(?:gitud)?\s*[:=]?\s*)?([NSEWO])?\s*(-?\d{1,3},\d+)\s*[°º]?\s*([NSEWO])?\s*$/i
+  );
+  if (mComma) {
+    const h1 = (mComma[1] || mComma[3] || "").toUpperCase();
+    const h2 = (mComma[4] || mComma[6] || "").toUpperCase();
+    let v1 = Number(mComma[2].replace(",", "."));
+    let v2 = Number(mComma[5].replace(",", "."));
+    if (["S", "W", "O"].includes(h1)) v1 = -Math.abs(v1);
+    if (["S", "W", "O"].includes(h2)) v2 = -Math.abs(v2);
+    const swap = ["E", "W", "O"].includes(h1) || ["N", "S"].includes(h2);
+    const lat = swap ? v2 : v1;
+    const lon = swap ? v1 : v2;
+    if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)), format: "Decimal (coma)" };
+    }
+  }
+
+  // 5B. Grados Decimales estándar (incluye prefijos lat/lon o hemisferios N/S/E/W/O)
+  const mDec = text.match(
+    /^\s*(?:lat(?:itud)?\s*[:=]?\s*)?([NSEWO])?\s*(-?\d{1,3}(?:\.\d+)?)\s*[°º]?\s*([NSEWO])?\s*[,;/\s]+\s*(?:lon(?:gitud)?\s*[:=]?\s*)?([NSEWO])?\s*(-?\d{1,3}(?:\.\d+)?)\s*[°º]?\s*([NSEWO])?\s*$/i
+  );
+  if (mDec && (mDec[2].includes(".") || mDec[5].includes(".") || mDec[1] || mDec[3] || mDec[4] || mDec[6])) {
+    const h1 = (mDec[1] || mDec[3] || "").toUpperCase();
+    const h2 = (mDec[4] || mDec[6] || "").toUpperCase();
+    let v1 = Number(mDec[2]);
+    let v2 = Number(mDec[5]);
+    if (["S", "W", "O"].includes(h1)) v1 = -Math.abs(v1);
+    if (["S", "W", "O"].includes(h2)) v2 = -Math.abs(v2);
+    const swap = ["E", "W", "O"].includes(h1) || ["N", "S"].includes(h2);
+    const lat = swap ? v2 : v1;
+    const lon = swap ? v1 : v2;
+    if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)), format: "Decimal WGS84" };
+    }
+  }
+
   return null;
 }
 

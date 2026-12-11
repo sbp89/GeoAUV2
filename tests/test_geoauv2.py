@@ -735,6 +735,49 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         self.assertIn("window.print()", report_html)
         self.assertLess(len(report_html), 450_000)
 
+    def test_multiformat_coordinate_parser_and_api(self) -> None:
+        from backend.utils.geo_utils import parse_coordinate_string
+
+        cases = [
+            ("7.945, -75.205", 7.945, -75.205),
+            ("7,945; -75,205", 7.945, -75.205),
+            ("7.945° N, 75.205° O", 7.945, -75.205),
+            ("75.205 W, 7.945 N", 7.945, -75.205),
+            ("lat: 7.0792 lon: -74.6988", 7.0792, -74.6988),
+            ("7°56'42\"N 75°12'18\"W", 7.945, -75.205),
+            ("7 04 45.1 N, 74 41 55.7 O", 7.079194, -74.698806),
+            ("7° 56.70' N, 75° 12.30' W", 7.945, -75.205),
+            ("https://www.google.com/maps/@7.945,-75.205,15z", 7.945, -75.205),
+            ("https://maps.google.com/?q=7.0792,-74.6988", 7.0792, -74.6988),
+            ("18N 477400 878220", 7.9447, -75.2050),
+            ("18P 533200E 782500N", 7.07906, -74.69936),
+            ("4812000, 2342000", 7.0920, -74.7029),
+            ("EPSG:9377 E:4812000 N:2342000", 7.0920, -74.7029),
+            ("MAGNA 3116 933200 1275500", 7.0789, -74.6820),
+        ]
+        for raw, exp_lat, exp_lon in cases:
+            res = parse_coordinate_string(raw)
+            self.assertIsNotNone(res, f"No parseó formato: {raw}")
+            self.assertAlmostEqual(res["lat"], exp_lat, delta=0.015, msg=f"Lat mismatch en {raw}")
+            self.assertAlmostEqual(res["lon"], exp_lon, delta=0.015, msg=f"Lon mismatch en {raw}")
+
+        # Endpoint GET /api/parse-coordinates y POST /api/parse-coordinates
+        r_get = self.client.get("/api/parse-coordinates", params={"q": "18N 477400 878220"})
+        self.assertEqual(r_get.status_code, 200)
+        d_get = r_get.json()
+        self.assertTrue(d_get["found"])
+        self.assertAlmostEqual(d_get["lat"], 7.9447, delta=0.01)
+
+        r_post = self.client.post("/api/parse-coordinates", json={"query": "EPSG:9377 4812000, 2342000"})
+        self.assertEqual(r_post.status_code, 200)
+        d_post = r_post.json()
+        self.assertTrue(d_post["found"])
+        self.assertAlmostEqual(d_post["lat"], 7.0920, delta=0.01)
+
+        r_bad = self.client.get("/api/parse-coordinates", params={"q": "texto sin coordenadas"})
+        self.assertEqual(r_bad.status_code, 200)
+        self.assertFalse(r_bad.json()["found"])
+
     def test_zero_external_system_traces_in_repository(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         forbidden_tokens = [

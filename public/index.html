@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/css/styles.css?v=2.8.0" />
+  <link rel="stylesheet" href="/css/styles.css?v=2.9.0" />
 </head>
 <body class="simple-mode">
   <!-- Barra Superior Ejecutiva -->
@@ -35,7 +35,7 @@
         type="text"
         id="inpPlaceSearch"
         autocomplete="off"
-        placeholder="Buscar municipio, río, mina o coordenada GPS (ej. Segovia, Río Nechí, 7.08,-74.70)..."
+        placeholder="Lugar o coordenada (Decimal, GMS, DDM, UTM, MAGNA, Google Maps)..."
         aria-label="Buscar ubicación o coordenada"
       />
       <button id="btnMyGps" class="btn-gps-inline" title="Usar mi ubicación GPS actual">📍 GPS</button>
@@ -111,20 +111,12 @@
               type="text"
               id="inpSimpleSearch"
               autocomplete="off"
-              placeholder="Municipio, río, vereda o lat, lon..."
+              placeholder="Lugar o coordenada (Decimal, GMS, DDM, UTM, MAGNA, Google Maps)..."
               aria-label="Buscar lugar o coordenada GPS"
             />
             <div id="simpleSearchDropdown" class="search-dropdown hidden" role="listbox"></div>
           </div>
-          <div class="quick-chips" id="simpleZoneChips">
-            <button type="button" class="chip-btn" data-preset="segovia">⛏️ Segovia</button>
-            <button type="button" class="chip-btn" data-preset="buritica">⛰️ Buriticá</button>
-            <button type="button" class="chip-btn" data-preset="san_lucas">💎 San Lucas</button>
-            <button type="button" class="chip-btn" data-preset="bajo_cauca">🌊 Nechí</button>
-            <button type="button" class="chip-btn" data-preset="choco_quito">🛶 Chocó</button>
-            <button type="button" class="chip-btn" data-preset="marmato">🔥 Marmato</button>
-            <button type="button" class="chip-btn" data-preset="bogota_control">🧪 Sin Oro</button>
-          </div>
+          <small class="muted-note coord-formats-hint">Formatos: Decimal (7.945, -75.205) · GMS (7°04'45"N) · DDM · UTM (18N) · MAGNA/EPSG:9377 · Google Maps</small>
         </section>
 
         <section class="simple-step-block">
@@ -1267,6 +1259,6 @@
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/js/app.js?v=2.8.0"></script>
+  <script src="/js/app.js?v=2.9.0"></script>
 </body>
 </html>

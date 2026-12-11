@@ -90,7 +90,12 @@ from backend.models import (
 from backend.services.anm_service import ANMService
 from backend.services.sgc_service import SGCService
 from backend.services.supabase_service import SupabaseService
-from backend.utils.geo_utils import bbox_to_geojson_polygon, point_to_bbox, utm_epsg_for_lonlat
+from backend.utils.geo_utils import (
+    bbox_to_geojson_polygon,
+    parse_coordinate_string,
+    point_to_bbox,
+    utm_epsg_for_lonlat,
+)
 
 
 app = FastAPI(
@@ -214,6 +219,22 @@ async def api_catalog() -> Dict[str, Any]:
         "yolo_models": YOLO_MINERAL_MODELS,
         "wavelengths_um": SPECTRAL_WAVELENGTHS_UM,
     }
+
+
+@app.get("/api/parse-coordinates")
+async def api_parse_coordinates_get(q: str = "") -> Dict[str, Any]:
+    res = parse_coordinate_string(q)
+    if not res:
+        return {"found": False}
+    return {"found": True, **res}
+
+
+@app.post("/api/parse-coordinates")
+async def api_parse_coordinates_post(body: Dict[str, Any]) -> Dict[str, Any]:
+    res = parse_coordinate_string(str((body or {}).get("query", "")))
+    if not res:
+        return {"found": False}
+    return {"found": True, **res}
 
 
 def _default_stack_for_sensor(
