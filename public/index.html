@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/css/styles.css?v=2.9.2" />
+  <link rel="stylesheet" href="/css/styles.css?v=2.9.4" />
 </head>
 <body class="simple-mode">
   <!-- Barra Superior Ejecutiva -->
@@ -174,18 +174,6 @@
         </section>
 
         <section class="simple-step-block simple-run-section">
-          <div class="mobile-hide-goldtype">
-            <h3>🪨 3. Tipo de Oro</h3>
-            <select id="selSimpleGoldType" aria-label="Tipo de Oro a Buscar">
-              <option value="auto_dual" selected>✨ Automático (Vetas + Oro en Ríos/Aluvial)</option>
-              <option value="orogenico_vetas">⛏️ Oro en Montaña / Vetas (Filones)</option>
-              <option value="aluvial_placer">🌊 Oro en Ríos / Aluvial (Terrazas)</option>
-              <option value="epitermal_bs">🌋 Oro Epitermal (Baja Sulfuración)</option>
-              <option value="epitermal_as">🔥 Oro Epitermal (Alta Sulfuración)</option>
-              <option value="porfido">⛰️ Pórfido Aurífero Au-Cu</option>
-            </select>
-          </div>
-
           <button type="button" id="btnSimpleRun" class="btn-primary simple-run-btn">
             <span class="pulse-dot"></span>
             <span>⚡ Estudiar Depósitos de Oro</span>
@@ -195,6 +183,17 @@
         <details class="simple-accordion" id="simpleOptionsAccordion">
           <summary>⚙️ Opciones Avanzadas y Muestras de Campo</summary>
           <div class="simple-acc-body">
+            <label class="adv-select-row">
+              <span>🪨 Tipo de Oro (Automático por defecto)</span>
+              <select id="selSimpleGoldType" aria-label="Tipo de Oro a Buscar">
+                <option value="auto_dual" selected>✨ Automático (Vetas + Oro en Ríos/Aluvial)</option>
+                <option value="orogenico_vetas">⛏️ Oro en Montaña / Vetas (Filones)</option>
+                <option value="aluvial_placer">🌊 Oro en Ríos / Aluvial (Terrazas)</option>
+                <option value="epitermal_bs">🌋 Oro Epitermal (Baja Sulfuración)</option>
+                <option value="epitermal_as">🔥 Oro Epitermal (Alta Sulfuración)</option>
+                <option value="porfido">⛰️ Pórfido Aurífero Au-Cu</option>
+              </select>
+            </label>
             <label class="chk-row" title="Evalúa geología y satélite sin penalizar si el área no tiene minas registradas en SGC">
               <input type="checkbox" id="chkGreenfield" />
               <span>🌲 Exploración Virgen (sin sesgo por ausencia de minas registradas)</span>
@@ -861,6 +860,16 @@
         <span class="mvp-cta">Detalles ›</span>
       </button>
 
+      <!-- Botón Flotante Mobile Tras Seleccionar un Punto en el Mapa -->
+      <div id="mobilePinAnalyzeBar" class="mobile-pin-analyze-bar mobile-only hidden" role="region" aria-label="Analizar punto seleccionado">
+        <div class="mpab-info">
+          <strong id="mpabCoords" class="mpab-coords mono">📍 0.0000, 0.0000</strong>
+          <small id="mpabSub" class="mpab-sub">Toque Analizar para evaluar aquí</small>
+        </div>
+        <button type="button" id="btnMobileAnalyzePin" class="mpab-btn">⚡ Analizar</button>
+        <button type="button" id="btnMobileCancelPin" class="mpab-close" aria-label="Descartar punto">✕</button>
+      </div>
+
       <!-- HUD Inferior Derecho: Diagnóstico Instantáneo bajo el Cursor (Modo Técnico) -->
       <div class="spectral-hud" id="spectralHud">
         <div class="hud-head">
@@ -1278,6 +1287,6 @@
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/js/app.js?v=2.9.2"></script>
+  <script src="/js/app.js?v=2.9.4"></script>
 </body>
 </html>

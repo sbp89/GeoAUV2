@@ -7,6 +7,7 @@
 
 const AUTH_TOKEN_KEY = "geoauv2_auth_token";
 const AUTH_USER_KEY = "geoauv2_auth_user";
+const LAST_GPS_STORAGE_KEY = "geoauv2_last_device_gps";
 
 const state = {
   catalog: null,
@@ -36,6 +37,10 @@ const state = {
   authToken: null,
   currentUser: null,
   appInitialized: false,
+  userOverrodeGoldType: false,
+  userMovedLocation: false,
+  mobilePendingPin: null,
+  lastSelectedPlaceLabel: "",
   loadingTimer: null,
   nominatimTimer: null,
   ctxMenu: { lat: null, lon: null, featureLayer: null, featureCtx: null },
@@ -200,8 +205,27 @@ function updateMobileVerdictPillVisibility() {
   const shouldShow =
     isMobileViewport() &&
     Boolean(state.analysis) &&
-    state.mobileView !== "right";
+    state.mobileView !== "right" &&
+    !state.mobilePendingPin;
   pill.classList.toggle("hidden", !shouldShow);
+}
+
+function showMobilePinAnalyzeBar(lat, lng, subText = "") {
+  const bar = document.getElementById("mobilePinAnalyzeBar");
+  if (!bar || !isMobileViewport()) return;
+  state.mobilePendingPin = { lat: Number(lat), lng: Number(lng) };
+  const coordsEl = document.getElementById("mpabCoords");
+  const subEl = document.getElementById("mpabSub");
+  if (coordsEl) coordsEl.textContent = `📍 ${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
+  if (subEl) subEl.textContent = subText || "Toque Analizar para evaluar este sector";
+  bar.classList.remove("hidden");
+  updateMobileVerdictPillVisibility();
+}
+
+function hideMobilePinAnalyzeBar() {
+  state.mobilePendingPin = null;
+  document.getElementById("mobilePinAnalyzeBar")?.classList.add("hidden");
+  updateMobileVerdictPillVisibility();
 }
 
 function syncMobileBackdrop() {
@@ -255,36 +279,111 @@ document.addEventListener("DOMContentLoaded", async () => {
   await checkAuthAndBoot();
 });
 
-async function resolveInitialDeviceLocation(timeoutMs = 7500) {
-  if (!navigator.geolocation) return null;
-  return new Promise((resolve) => {
+function saveLastDeviceGps(lat, lon) {
+  try {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    localStorage.setItem(LAST_GPS_STORAGE_KEY, JSON.stringify({ lat, lon, ts: Date.now() }));
+  } catch (_) {
+    /* silencioso */
+  }
+}
+
+function loadLastDeviceGps(maxAgeMs = 86400000) {
+  try {
+    const raw = localStorage.getItem(LAST_GPS_STORAGE_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (
+      obj &&
+      Number.isFinite(Number(obj.lat)) &&
+      Number.isFinite(Number(obj.lon)) &&
+      Date.now() - Number(obj.ts || 0) <= maxAgeMs
+    ) {
+      return { lat: Number(obj.lat), lon: Number(obj.lon) };
+    }
+  } catch (_) {
+    /* silencioso */
+  }
+  return null;
+}
+
+const _gpsBootTracker = {
+  promise: null,
+  resolvedPos: null,
+  lateCallback: null,
+  lateApplied: false,
+};
+
+function beginDeviceGpsCapture(onLateFix = null) {
+  if (onLateFix) _gpsBootTracker.lateCallback = onLateFix;
+  if (_gpsBootTracker.resolvedPos) return Promise.resolve(_gpsBootTracker.resolvedPos);
+  if (_gpsBootTracker.promise) return _gpsBootTracker.promise;
+  if (!navigator.geolocation) return Promise.resolve(null);
+
+  _gpsBootTracker.promise = new Promise((resolve) => {
     let settled = false;
-    const done = (val) => {
+    const finish = (pos) => {
+      if (pos) {
+        saveLastDeviceGps(pos.lat, pos.lon);
+        _gpsBootTracker.resolvedPos = pos;
+        if (_gpsBootTracker.lateCallback && !_gpsBootTracker.lateApplied && !state.userMovedLocation) {
+          _gpsBootTracker.lateApplied = true;
+          try {
+            _gpsBootTracker.lateCallback(pos);
+          } catch (_) {
+            /* silencioso */
+          }
+        }
+      }
       if (settled) return;
       settled = true;
-      resolve(val);
+      resolve(pos || null);
     };
-    const guard = setTimeout(() => done(null), timeoutMs + 300);
+
+    const tryHighAccuracy = () => {
+      try {
+        navigator.geolocation.getCurrentPosition(
+          (p) => finish({ lat: Number(p.coords.latitude.toFixed(6)), lon: Number(p.coords.longitude.toFixed(6)) }),
+          () => finish(null),
+          { enableHighAccuracy: true, timeout: 12000, maximumAge: 300000 }
+        );
+      } catch (_) {
+        finish(null);
+      }
+    };
+
     try {
       navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          clearTimeout(guard);
-          done({
-            lat: Number(pos.coords.latitude.toFixed(6)),
-            lon: Number(pos.coords.longitude.toFixed(6)),
-          });
+        (p) => finish({ lat: Number(p.coords.latitude.toFixed(6)), lon: Number(p.coords.longitude.toFixed(6)) }),
+        (err) => {
+          // Si no fue denegado explícitamente (code !== 1), reintentar con alta precisión GPS
+          if (err && err.code !== 1) tryHighAccuracy();
+          else finish(null);
         },
-        () => {
-          clearTimeout(guard);
-          done(null);
-        },
-        { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: 300000 }
+        { enableHighAccuracy: false, timeout: 7000, maximumAge: 180000 }
       );
     } catch (_) {
-      clearTimeout(guard);
-      done(null);
+      finish(null);
     }
   });
+  return _gpsBootTracker.promise;
+}
+
+async function fetchApproxIpLocation(timeoutMs = 1800) {
+  try {
+    const ac = new AbortController();
+    const tm = setTimeout(() => ac.abort(), timeoutMs);
+    const r = await fetch("/api/client-location", { signal: ac.signal });
+    clearTimeout(tm);
+    if (!r.ok) return null;
+    const d = await r.json();
+    if (d && d.found && Number.isFinite(Number(d.lat)) && Number.isFinite(Number(d.lon))) {
+      return { lat: Number(d.lat), lon: Number(d.lon), city: d.city || "" };
+    }
+  } catch (_) {
+    /* silencioso */
+  }
+  return null;
 }
 
 function markDeviceGpsOnMap(lat, lon) {
@@ -296,9 +395,29 @@ function markDeviceGpsOnMap(lat, lon) {
     iconSize: [22, 22],
     iconAnchor: [11, 11],
   });
-  deviceGpsMarker = L.marker([lat, lon], { icon, zIndexOffset: 900 })
+  deviceGpsMarker = L.marker([lat, lon], { icon, zIndexOffset: 900, interactive: false })
     .bindTooltip("📍 Tu ubicación GPS del dispositivo")
     .addTo(map);
+}
+
+function _applyBootCoordinatesToUi(lat, lon, labelText, markGps = true) {
+  document.getElementById("inpLat").value = lat.toFixed(5);
+  document.getElementById("inpLon").value = lon.toFixed(5);
+  document.getElementById("inpDepositModel").value = "auto_dual";
+  document.getElementById("inpDepositModelQuick").value = "auto_dual";
+  updateDepositDescription();
+  const hint = document.getElementById("simpleCoordsHint");
+  if (hint) {
+    hint.textContent = `${labelText}: ${lat.toFixed(4)}, ${lon.toFixed(4)} (clic en mapa para mover)`;
+  }
+  const mLbl = document.getElementById("mobileSearchLabel");
+  if (mLbl) {
+    mLbl.textContent = `📍 ${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+    mLbl.classList.add("has-value");
+  }
+  map.setView([lat, lon], 14);
+  if (markGps) markDeviceGpsOnMap(lat, lon);
+  updateDmsTelemetry();
 }
 
 async function startGeoAuWorkspace() {
@@ -307,34 +426,51 @@ async function startGeoAuWorkspace() {
     return;
   }
   state.appInitialized = true;
-  const [, , devicePos] = await Promise.all([
+
+  const waitForInitialGps = Promise.race([
+    beginDeviceGpsCapture((latePos) => {
+      if (!latePos || state.userMovedLocation) return;
+      _applyBootCoordinatesToUi(latePos.lat, latePos.lon, "GPS del dispositivo", true);
+      syncSimpleSelectorsFromTechnical();
+      showToast("📍 GPS del dispositivo conectado: actualizando análisis a su ubicación actual...");
+      runPipeline("Mi Ubicación GPS");
+    }),
+    new Promise((res) => setTimeout(() => res(null), 8500)),
+  ]);
+
+  const [, , livePos] = await Promise.all([
     checkHealth(),
     loadCatalog(),
-    resolveInitialDeviceLocation(7500),
+    waitForInitialGps,
   ]);
-  if (devicePos) {
-    document.getElementById("inpLat").value = devicePos.lat.toFixed(5);
-    document.getElementById("inpLon").value = devicePos.lon.toFixed(5);
-    document.getElementById("inpDepositModel").value = "auto_dual";
-    document.getElementById("inpDepositModelQuick").value = "auto_dual";
-    updateDepositDescription();
-    const hint = document.getElementById("simpleCoordsHint");
-    if (hint) {
-      hint.textContent = `GPS del dispositivo: ${devicePos.lat.toFixed(4)}, ${devicePos.lon.toFixed(4)} (clic en mapa para mover)`;
-    }
-    const mLbl = document.getElementById("mobileSearchLabel");
-    if (mLbl) {
-      mLbl.textContent = `📍 ${devicePos.lat.toFixed(4)}, ${devicePos.lon.toFixed(4)}`;
-      mLbl.classList.add("has-value");
-    }
-    map.setView([devicePos.lat, devicePos.lon], 14);
-    markDeviceGpsOnMap(devicePos.lat, devicePos.lon);
+
+  let bootLabel = null;
+  if (livePos) {
+    _gpsBootTracker.lateApplied = true;
+    _applyBootCoordinatesToUi(livePos.lat, livePos.lon, "GPS del dispositivo", true);
+    bootLabel = "Mi Ubicación GPS";
   } else {
-    showToast("Sin permiso GPS activo: mostrando zona base. Use 📍 Mi GPS o busque cualquier coordenada.");
+    const cachedGps = loadLastDeviceGps();
+    if (cachedGps) {
+      _applyBootCoordinatesToUi(cachedGps.lat, cachedGps.lon, "GPS reciente", true);
+      bootLabel = "Mi Ubicación GPS";
+    } else {
+      const ipLoc = await fetchApproxIpLocation(1800);
+      if (ipLoc) {
+        _applyBootCoordinatesToUi(ipLoc.lat, ipLoc.lon, ipLoc.city ? `Ubicación (${ipLoc.city})` : "Ubicación aproximada", false);
+        bootLabel = ipLoc.city ? `Ubicación (${ipLoc.city})` : "Ubicación Aproximada";
+      } else {
+        showToast("Active el permiso de ubicación en su navegador o toque 📍 Mi GPS para estudiar su ubicación exacta.");
+      }
+    }
   }
+
+  document.getElementById("inpDepositModel").value = "auto_dual";
+  document.getElementById("inpDepositModelQuick").value = "auto_dual";
+  updateDepositDescription();
   updateDmsTelemetry();
   syncSimpleSelectorsFromTechnical();
-  await runPipeline(devicePos ? "Mi Ubicación GPS" : null);
+  await runPipeline(bootLabel);
   await runMagnetometry(true);
   setTimeout(() => map.invalidateSize(), 120);
 }
@@ -389,8 +525,9 @@ function initMap() {
     dark_geo: darkGeo,
   };
 
+  const initGps = loadLastDeviceGps();
   map = L.map("map", {
-    center: [7.0792, -74.6988],
+    center: initGps ? [initGps.lat, initGps.lon] : [7.0792, -74.6988],
     zoom: 13,
     maxZoom: 20,
     layers: [googleSat],
@@ -544,6 +681,7 @@ function bindUIEvents() {
 
   document.getElementById("selSimpleGoldType")?.addEventListener("change", (e) => {
     const val = e.target.value;
+    state.userOverrodeGoldType = val !== "auto_dual";
     document.getElementById("inpDepositModel").value = val;
     document.getElementById("inpDepositModelQuick").value = val;
     updateDepositDescription();
@@ -588,6 +726,35 @@ function bindUIEvents() {
           setSimpleAreaMode("square");
           jumpToLocation(parsed.lat, parsed.lon, `Coordenada ${parsed.format}`, null, true);
           return;
+        }
+      } else if (
+        qVal.length >= 2 &&
+        qVal !== state.lastSelectedPlaceLabel &&
+        qVal !== (state.analysis?.metadata?.roi_name || "")
+      ) {
+        const firstHit = document.querySelector("#simpleSearchDropdown .search-item[data-lat]");
+        if (firstHit) {
+          firstHit.click();
+          return;
+        }
+        try {
+          const ctr = map ? map.getCenter() : { lat: 6.5, lng: -75.0 };
+          const gr = await fetch(
+            `/api/geocode?q=${encodeURIComponent(qVal)}&lat=${ctr.lat.toFixed(4)}&lon=${ctr.lng.toFixed(4)}&limit=5`
+          );
+          if (gr.ok) {
+            const gd = await gr.json();
+            const top = (gd.results || [])[0];
+            if (top) {
+              document.getElementById("simpleSearchDropdown")?.classList.add("hidden");
+              clearCustomPolygon();
+              setSimpleAreaMode("square");
+              jumpToLocation(top.lat, top.lon, `${top.name}${top.sub ? ", " + top.sub : ""}`, null, true);
+              return;
+            }
+          }
+        } catch (_) {
+          /* silencioso */
         }
       }
     }
@@ -659,6 +826,7 @@ function bindUIEvents() {
   // Sincronización entre selectores de Modelo de Depósito (Paso 1 y Paso 5)
   const syncModelSelects = (sourceEl, targetEl) => {
     sourceEl.addEventListener("change", () => {
+      state.userOverrodeGoldType = sourceEl.value !== "auto_dual";
       targetEl.value = sourceEl.value;
       updateDepositDescription();
       syncSimpleSelectorsFromTechnical();
@@ -675,13 +843,16 @@ function bindUIEvents() {
   document.getElementById("presetSelect").addEventListener("change", (e) => {
     const p = (state.catalog?.presets || []).find((x) => x.id === e.target.value);
     if (!p) return;
+    state.userMovedLocation = true;
     clearCustomPolygon();
     setSimpleAreaMode("square");
     document.getElementById("inpLat").value = p.lat;
     document.getElementById("inpLon").value = p.lon;
     document.getElementById("inpRoiKm").value = p.roi_size_km;
-    document.getElementById("inpDepositModel").value = p.deposit_model;
-    document.getElementById("inpDepositModelQuick").value = p.deposit_model;
+    const chosenModel = state.simpleMode && !state.userOverrodeGoldType ? "auto_dual" : p.deposit_model;
+    if (!state.simpleMode) state.userOverrodeGoldType = chosenModel !== "auto_dual";
+    document.getElementById("inpDepositModel").value = chosenModel;
+    document.getElementById("inpDepositModelQuick").value = chosenModel;
     document.getElementById("inpSensorMode").value = p.sensor_mode;
     state.customTransect = null;
     updateDmsTelemetry();
@@ -728,6 +899,7 @@ function bindUIEvents() {
       (pos) => {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lon = Number(pos.coords.longitude.toFixed(6));
+        saveLastDeviceGps(lat, lon);
         clearCustomPolygon();
         setSimpleAreaMode("square");
         markDeviceGpsOnMap(lat, lon);
@@ -736,7 +908,7 @@ function bindUIEvents() {
       (err) => {
         showToast("No se pudo acceder al GPS: verifique permisos de ubicación (" + err.message + ")");
       },
-      { enableHighAccuracy: true, timeout: 8000 }
+      { enableHighAccuracy: true, timeout: 10000 }
     );
   });
 
@@ -1085,6 +1257,7 @@ function computeGeoJsonFeatureAreaHa(geojsonObj) {
 }
 
 function applyCustomPolygon(geojsonFeature, label = "Lote Personalizado") {
+  state.userMovedLocation = true;
   state.customPolygonGeoJson = geojsonFeature;
   if (customPolyLayer) {
     map.removeLayer(customPolyLayer);
@@ -1628,6 +1801,9 @@ function bindCleanSimpleUIEvents(bindPeekButton) {
 function switchMobileView(view) {
   const targetView = view === "left" || view === "right" ? view : "map";
   state.mobileView = targetView;
+  if (targetView !== "map") {
+    hideMobilePinAnalyzeBar();
+  }
   resetMobileSheetTransforms();
   document.getElementById("simpleLayersPopover")?.classList.add("hidden");
   document.getElementById("mobileMoreMenu")?.classList.add("hidden");
@@ -1911,16 +2087,30 @@ async function resolveCoordinateQueryAsync(rawText) {
   return null;
 }
 
+function normalizeSearchStr(val) {
+  return String(val || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function attachPlaceSearchInput(inpId, ddId) {
   const inp = document.getElementById(inpId);
   const dd = document.getElementById(ddId);
   if (!inp || !dd) return;
 
   let projTimer = null;
+  let geoAbort = null;
 
   inp.addEventListener("input", () => {
     const q = inp.value.trim();
     clearTimeout(projTimer);
+    if (geoAbort) {
+      geoAbort.abort();
+      geoAbort = null;
+    }
     if (q.length < 2) {
       dd.classList.add("hidden");
       return;
@@ -1938,52 +2128,88 @@ function attachPlaceSearchInput(inpId, ddId) {
         if (resolved && inp.value.trim() === q) {
           renderCoordinateSearchDropdown(resolved, dd, inp);
         }
-      }, 220);
+      }, 200);
       return;
     }
 
-    const ql = q.toLowerCase();
-    const localHits = MINING_PLACES_DB.filter(
-      (p) => p.name.toLowerCase().includes(ql) || p.sub.toLowerCase().includes(ql)
-    ).slice(0, 6);
+    const ql = normalizeSearchStr(q);
+    const qTokens = ql.split(" ").filter((t) => t.length >= 2);
+    const localHits = MINING_PLACES_DB.filter((p) => {
+      const hay = normalizeSearchStr(`${p.name} ${p.sub}`);
+      return hay.includes(ql) || (qTokens.length > 0 && qTokens.every((t) => hay.includes(t)));
+    }).slice(0, 6);
 
-    renderSearchDropdown(localHits, [], dd, inp);
+    if (localHits.length) {
+      renderSearchDropdown(localHits, [], dd, inp);
+    } else {
+      dd.innerHTML = `<div class="search-item is-loading-hint"><div><strong>🔎 Buscando "${escapeHtmlStr(q)}"...</strong><br><small>Consultando municipios, veredas y sectores de Colombia</small></div></div>`;
+      dd.classList.remove("hidden");
+    }
 
     clearTimeout(state.nominatimTimer);
     state.nominatimTimer = setTimeout(async () => {
       try {
-        const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=co,pe,bo,ec,cl,us&q=${encodeURIComponent(q)}`;
-        const r = await fetch(url, { headers: { "Accept-Language": "es" } });
-        if (!r.ok) return;
-        const remote = await r.json();
-        const osmHits = (remote || []).map((it) => ({
-          name: it.display_name.split(",").slice(0, 2).join(", "),
-          sub: it.display_name.split(",").slice(2, 4).join(", "),
+        geoAbort = new AbortController();
+        const ctr = map ? map.getCenter() : { lat: 6.5, lng: -75.0 };
+        const url = `/api/geocode?q=${encodeURIComponent(q)}&lat=${ctr.lat.toFixed(4)}&lon=${ctr.lng.toFixed(4)}&limit=10`;
+        const r = await fetch(url, { signal: geoAbort.signal });
+        if (!r.ok || inp.value.trim() !== q) return;
+        const payload = await r.json();
+        const remoteHits = (payload.results || []).map((it) => ({
+          name: it.name,
+          sub: it.sub || "Colombia",
           lat: Number(it.lat),
           lon: Number(it.lon),
+          category: it.category || "Lugar",
           model: null,
         }));
-        renderSearchDropdown(localHits, osmHits, dd, inp);
-      } catch (_) {
-        /* silencioso si sin red externa */
+        renderSearchDropdown(localHits, remoteHits, dd, inp);
+      } catch (err) {
+        if (err?.name !== "AbortError" && !localHits.length) {
+          dd.classList.add("hidden");
+        }
       }
-    }, 340);
+    }, 220);
   });
 
   inp.addEventListener("keydown", async (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      const first = dd.querySelector(".search-item");
+      const first = dd.querySelector(".search-item[data-lat]");
       if (first) {
         first.click();
         return;
       }
-      const coord = await resolveCoordinateQueryAsync(inp.value.trim());
+      const qRaw = inp.value.trim();
+      const coord = await resolveCoordinateQueryAsync(qRaw);
       if (coord) {
         dd.classList.add("hidden");
         clearCustomPolygon();
         setSimpleAreaMode("square");
         jumpToLocation(coord.lat, coord.lon, `${coord.lat.toFixed(5)}, ${coord.lon.toFixed(5)}`, null, true);
+        return;
+      }
+      if (qRaw.length >= 2) {
+        try {
+          const ctr = map ? map.getCenter() : { lat: 6.5, lng: -75.0 };
+          const r = await fetch(`/api/geocode?q=${encodeURIComponent(qRaw)}&lat=${ctr.lat.toFixed(4)}&lon=${ctr.lng.toFixed(4)}&limit=5`);
+          if (r.ok) {
+            const payload = await r.json();
+            const top = (payload.results || [])[0];
+            if (top) {
+              dd.classList.add("hidden");
+              const lbl = top.sub ? `${top.name}, ${top.sub}` : top.name;
+              inp.value = lbl;
+              clearCustomPolygon();
+              setSimpleAreaMode("square");
+              jumpToLocation(top.lat, top.lon, lbl, null, true);
+              return;
+            }
+          }
+          showToast(`No se encontró "${qRaw}". Pruebe incluyendo municipio o coordenada.`);
+        } catch (_) {
+          /* silencioso */
+        }
       }
     }
   });
@@ -2000,41 +2226,47 @@ function bindOmniboxSearch() {
   attachPlaceSearchInput("inpSimpleSearch", "simpleSearchDropdown");
 }
 
-function renderSearchDropdown(localHits, osmHits, ddEl = null, inpEl = null) {
+function renderSearchDropdown(localHits, remoteHits, ddEl = null, inpEl = null) {
   const dd = ddEl || document.getElementById("searchDropdown");
   const combined = [...localHits];
-  osmHits.forEach((o) => {
-    if (!combined.some((c) => Math.abs(c.lat - o.lat) < 0.03 && Math.abs(c.lon - o.lon) < 0.03)) {
+  remoteHits.forEach((o) => {
+    if (!combined.some((c) => Math.abs(c.lat - o.lat) < 0.008 && Math.abs(c.lon - o.lon) < 0.008)) {
       combined.push(o);
     }
   });
 
   if (!combined.length) {
-    dd.classList.add("hidden");
+    dd.innerHTML = `<div class="search-item is-loading-hint"><div><strong>Sin coincidencias directas</strong><br><small>Pruebe otro nombre, municipio + sector o pegue coordenadas GPS</small></div></div>`;
+    dd.classList.remove("hidden");
     return;
   }
 
   dd.innerHTML = combined
-    .slice(0, 8)
-    .map(
-      (item) => `<div class="search-item" data-lat="${item.lat}" data-lon="${item.lon}" data-name="${item.name}" data-model="${item.model || ""}">
-        <div><strong>${item.name}</strong><br><small>${item.sub || ""}</small></div>
-        <span class="pill">${item.model === "aluvial_placer" ? "🌊 Aluvial" : (item.model ? "⛏️ Distrito Au" : "🗺️ Mapa")}</span>
-      </div>`
-    )
+    .slice(0, 10)
+    .map((item) => {
+      const catBadge = item.model === "aluvial_placer"
+        ? "🌊 Aluvial"
+        : (item.model ? "⛏️ Distrito Au" : `📍 ${escapeHtmlStr(item.category || "Mapa")}`);
+      const fullLabel = item.sub && !item.name.includes(",") ? `${item.name}, ${item.sub}` : item.name;
+      return `<div class="search-item" data-lat="${item.lat}" data-lon="${item.lon}" data-name="${escapeHtmlStr(fullLabel)}" data-model="${item.model || ""}">
+        <div><strong>${escapeHtmlStr(item.name)}</strong><br><small>${escapeHtmlStr(item.sub || "")}</small></div>
+        <span class="pill">${catBadge}</span>
+      </div>`;
+    })
     .join("");
   dd.classList.remove("hidden");
   attachSearchItemClicks(dd, inpEl);
 }
 
 function attachSearchItemClicks(dd, inpEl = null) {
-  dd.querySelectorAll(".search-item").forEach((el) => {
+  dd.querySelectorAll(".search-item[data-lat]").forEach((el) => {
     el.addEventListener("click", () => {
       const lat = Number(el.dataset.lat);
       const lon = Number(el.dataset.lon);
       const nm = el.dataset.name;
       const mdl = el.dataset.model || null;
       dd.classList.add("hidden");
+      state.lastSelectedPlaceLabel = nm;
       if (inpEl) inpEl.value = nm;
       const omni = document.getElementById("inpPlaceSearch");
       if (omni) omni.value = nm;
@@ -2044,15 +2276,18 @@ function attachSearchItemClicks(dd, inpEl = null) {
 }
 
 function jumpToLocation(lat, lon, labelName, modelOverride, autoRun = true) {
+  state.userMovedLocation = true;
+  if (labelName) state.lastSelectedPlaceLabel = labelName;
   document.getElementById("inpLat").value = lat.toFixed(5);
   document.getElementById("inpLon").value = lon.toFixed(5);
-  const effectiveModel = modelOverride || (state.simpleMode ? "auto_dual" : null);
-  if (effectiveModel) {
-    document.getElementById("inpDepositModel").value = effectiveModel;
-    document.getElementById("inpDepositModelQuick").value = effectiveModel;
-    updateDepositDescription();
-    syncSimpleSelectorsFromTechnical();
-  }
+  // Mantener Tipo de Oro siempre automático salvo cambio manual explícito en Opciones Avanzadas
+  const effectiveModel = state.userOverrodeGoldType
+    ? (document.getElementById("inpDepositModel").value || "auto_dual")
+    : "auto_dual";
+  document.getElementById("inpDepositModel").value = effectiveModel;
+  document.getElementById("inpDepositModelQuick").value = effectiveModel;
+  updateDepositDescription();
+  syncSimpleSelectorsFromTechnical();
   state.customTransect = null;
   updateDmsTelemetry();
   if (window.innerWidth <= 960) {
@@ -2402,7 +2637,7 @@ function buildAnalysisPayload(customProjectName = null) {
     apply_sieve_filter: document.getElementById("chkSieve").checked,
     sieve_min_pixels: Number(document.getElementById("inpSievePx").value),
     training_samples: state.userSamples,
-    deposit_model: document.getElementById("inpDepositModel").value,
+    deposit_model: state.userOverrodeGoldType ? (document.getElementById("inpDepositModel").value || "auto_dual") : "auto_dual",
     polygon_geojson: state.customPolygonGeoJson || null,
     greenfield_mode: document.getElementById("chkGreenfield")?.checked ?? false,
     field_samples: state.fieldSamples || [],
@@ -2449,6 +2684,7 @@ function stopLoadingProgress() {
 }
 
 async function runPipeline(customName = null) {
+  hideMobilePinAnalyzeBar();
   if (isMobileViewport() && state.mobileView !== "map") {
     switchMobileView("map");
   }
@@ -3250,6 +3486,7 @@ function renderMapLayers(data) {
     weight: 1.5,
     fillColor: "#0b0f17",
     fillOpacity: 0.8,
+    interactive: false,
   }).bindTooltip(data.metadata.is_custom_polygon ? "Centro del Lote" : "Centro del Cuadrante").addTo(map);
 
   const fitTargetBounds =
@@ -3357,65 +3594,84 @@ function renderMapLayers(data) {
     });
   });
 
-  // 4. Títulos Mineros ANM
+  // 4. Títulos Mineros ANM (incluye títulos en alrededores con trazo punteado; clic izquierdo libre)
   anmLayerGroup.clearLayers();
   if (data.vector_layers?.titulos_vigentes?.features?.length) {
     L.geoJSON(data.vector_layers.titulos_vigentes, {
-      style: { color: "#a855f7", weight: 1.8, fillColor: "#a855f7", fillOpacity: 0.08 },
+      bubblingMouseEvents: true,
+      style: (feat) => {
+        const isNearby = (feat?.properties || {})._geoau_scope === "nearby";
+        return isNearby
+          ? { color: "#c084fc", weight: 1.5, fillColor: "#a855f7", fillOpacity: 0.04, dashArray: "5,4" }
+          : { color: "#a855f7", weight: 2.0, fillColor: "#a855f7", fillOpacity: 0.10 };
+      },
       onEachFeature: (f, l) => {
         const pr = f.properties || {};
+        const isNearby = pr._geoau_scope === "nearby";
         const exp = pr.CODIGO_EXPEDIENTE || pr.NUMERO_EXPEDIENTE || pr.EXPEDIENTE || "Vigente";
         const tit = pr.NOMBRE_DE_TITULAR || pr.TITULAR || "Concesión Minera Registrada";
-        l.bindPopup(
-          `<div class="popup-card">
-            <div class="popup-head" style="color:#c084fc;">📜 Título Minero ANM</div>
-            <div><strong>Expediente:</strong> ${exp}</div>
-            <div><strong>Titular:</strong> ${tit}</div>
-            <div><strong>Mineral:</strong> ${pr.MINERALES || "Metales Preciosos"}</div>
-          </div>`
-        );
+        const tagScope = isNearby ? " (Aledaño al sector)" : "";
+        const popupHtml =
+          `<div class="popup-card">` +
+          `<div class="popup-head" style="color:#c084fc;">📜 Título Minero ANM${tagScope}</div>` +
+          `<div><strong>Expediente:</strong> ${exp}</div>` +
+          `<div><strong>Titular:</strong> ${tit}</div>` +
+          `<div><strong>Mineral:</strong> ${pr.MINERALES || "Metales Preciosos"}</div>` +
+          `</div>`;
+        l.on("click", () => {
+          state._clickedOverlayLabel = isNearby ? `📜 Título Aledaño ${exp}` : `📜 Título ANM ${exp}`;
+        });
         attachContextMenuToLayer(l, {
           kind: "anm",
-          label: `📜 Título ANM: ${exp}`,
+          label: isNearby ? `📜 Título Aledaño: ${exp}` : `📜 Título ANM: ${exp}`,
           detail: tit,
+          popupHtml,
         });
       },
     }).addTo(anmLayerGroup);
   }
 
-  // 5. Áreas Protegidas RUNAP y Zonas Étnicas Restringidas
+  // 5. Áreas Protegidas RUNAP y Zonas Étnicas Restringidas (clic izquierdo libre; clic derecho abre ficha)
   runapLayerGroup.clearLayers();
   if (data.vector_layers?.areas_protegidas_runap?.features?.length) {
     L.geoJSON(data.vector_layers.areas_protegidas_runap, {
+      bubblingMouseEvents: true,
       style: { color: "#ef4444", weight: 2.0, fillColor: "#ef4444", fillOpacity: 0.16, dashArray: "5,4" },
       onEachFeature: (f, l) => {
         const pr = f.properties || {};
         const apNom = pr.ap_nombre || pr.NOMBRE || "Área Protegida";
-        l.bindPopup(
+        const popupHtml =
           `<div class="popup-card"><div class="popup-head" style="color:#f87171;">⛔ Área Protegida RUNAP</div>` +
           `<div><strong>Nombre:</strong> ${apNom}</div>` +
-          `<div><strong>Categoría:</strong> ${pr.ap_categoria || pr.CATEGORIA || "PNN / Reserva"}</div></div>`
-        );
+          `<div><strong>Categoría:</strong> ${pr.ap_categoria || pr.CATEGORIA || "PNN / Reserva"}</div></div>`;
+        l.on("click", () => {
+          state._clickedOverlayLabel = `⛔ RUNAP: ${apNom}`;
+        });
         attachContextMenuToLayer(l, {
           kind: "runap",
           label: `⛔ RUNAP: ${apNom}`,
+          popupHtml,
         });
       },
     }).addTo(runapLayerGroup);
   }
   if (data.vector_layers?.zonas_restringidas?.features?.length) {
     L.geoJSON(data.vector_layers.zonas_restringidas, {
+      bubblingMouseEvents: true,
       style: { color: "#f97316", weight: 1.8, fillColor: "#f97316", fillOpacity: 0.12, dashArray: "4,4" },
       onEachFeature: (f, l) => {
         const pr = f.properties || {};
         const zrNom = pr.NOMBRE || pr.TIPO || "Resguardo o Zona Especial";
-        l.bindPopup(
+        const popupHtml =
           `<div class="popup-card"><div class="popup-head" style="color:#fb923c;">🚧 Zona Minera Restringida</div>` +
-          `<div>${zrNom}</div></div>`
-        );
+          `<div>${zrNom}</div></div>`;
+        l.on("click", () => {
+          state._clickedOverlayLabel = `🚧 Zona Restringida: ${zrNom}`;
+        });
         attachContextMenuToLayer(l, {
           kind: "restricted",
           label: `🚧 Zona Restringida: ${zrNom}`,
+          popupHtml,
         });
       },
     }).addTo(runapLayerGroup);
@@ -3829,8 +4085,63 @@ function drawTransectLineOnMap(p1, p2, labelText) {
     .addTo(measureLayerGroup);
 }
 
+function applySelectedCenterPoint(lat, lng, areaNote = null, suppressToast = false) {
+  state.userMovedLocation = true;
+  const latStr = Number(lat).toFixed(5);
+  const lonStr = Number(lng).toFixed(5);
+  const coordStr = `${latStr}, ${lonStr}`;
+  state.lastSelectedPlaceLabel = coordStr;
+
+  const inpLat = document.getElementById("inpLat");
+  const inpLon = document.getElementById("inpLon");
+  if (inpLat) inpLat.value = latStr;
+  if (inpLon) inpLon.value = lonStr;
+  updateDmsTelemetry();
+
+  const s1 = document.getElementById("inpSimpleSearch");
+  const s2 = document.getElementById("inpPlaceSearch");
+  if (s1) s1.value = coordStr;
+  if (s2) s2.value = coordStr;
+
+  const hint = document.getElementById("simpleCoordsHint");
+  if (hint) {
+    hint.textContent = `Centro actual: ${Number(lat).toFixed(4)}, ${Number(lng).toFixed(4)} (clic en mapa para mover)`;
+  }
+
+  const mLbl = document.getElementById("mobileSearchLabel");
+  if (mLbl) {
+    mLbl.textContent = `${Number(lat).toFixed(4)}, ${Number(lng).toFixed(4)}`;
+    mLbl.classList.add("has-value");
+  }
+
+  if (centerCrosshair) {
+    centerCrosshair.setLatLng([lat, lng]);
+    if (typeof centerCrosshair.bringToFront === "function") centerCrosshair.bringToFront();
+  } else if (map) {
+    centerCrosshair = L.circleMarker([lat, lng], {
+      radius: 6,
+      color: "#fde047",
+      weight: 2.2,
+      fillColor: "#0f172a",
+      fillOpacity: 0.92,
+      interactive: false,
+    }).bindTooltip("Punto GPS seleccionado").addTo(map);
+  }
+
+  if (suppressToast) return;
+
+  if (areaNote) {
+    showToast(`📍 Punto GPS fijado (${Number(lat).toFixed(4)}, ${Number(lng).toFixed(4)}) · Sobre ${areaNote} — Clic derecho para ver ficha.`);
+  } else {
+    showToast(`📍 Punto GPS fijado en (${Number(lat).toFixed(4)}, ${Number(lng).toFixed(4)}) — Presione 'Estudiar Depósitos de Oro'`);
+  }
+}
+
 function onMapClick(e) {
   const { lat, lng } = e.latlng;
+  const areaNote = state._clickedOverlayLabel || null;
+  state._clickedOverlayLabel = null;
+
   const popLayers = document.getElementById("simpleLayersPopover");
   if (popLayers && !popLayers.classList.contains("hidden")) {
     popLayers.classList.add("hidden");
@@ -3870,23 +4181,22 @@ function onMapClick(e) {
     return;
   }
 
-  if (isMobileViewport() && inspectPixelAtLatLng(lat, lng)) {
-    document.getElementById("simpleHoverBar")?.classList.add("mobile-tap-open");
-    return;
-  }
-
   if (state.areaMode === "polygon" && state.customPolygonGeoJson) {
     inspectPixelAtLatLng(lat, lng);
     showToast("Modo Lote activo: usando el polígono actual (use 'Cuadrante' o dibuje un nuevo lote para mover).");
     return;
   }
 
-  // Clic estándar: mover centro del cuadrante y mostrar vista previa
-  document.getElementById("inpLat").value = lat.toFixed(5);
-  document.getElementById("inpLon").value = lng.toFixed(5);
-  updateDmsTelemetry();
-  if (centerCrosshair) centerCrosshair.setLatLng([lat, lng]);
-  showToast(`Centro fijado en (${lat.toFixed(4)}, ${lng.toFixed(4)}) — Presione 'Estudiar Zona'`);
+  if (isMobileViewport()) {
+    applySelectedCenterPoint(lat, lng, areaNote, true);
+    const quickSample = getQuickContextSample(lat, lng);
+    const subTxt = areaNote || quickSample || "Toque ⚡ Analizar para estudiar aquí";
+    showMobilePinAnalyzeBar(lat, lng, subTxt);
+    return;
+  }
+
+  // Clic estándar escritorio: mover centro del cuadrante (incluso sobre títulos ANM o zonas RUNAP)
+  applySelectedCenterPoint(lat, lng, areaNote);
 }
 
 function onMapMouseMove(e) {
@@ -4416,7 +4726,7 @@ async function fetchGeeTemplate() {
       end_date: document.getElementById("inpEndDate").value,
       cloud_cover_max: Number(document.getElementById("inpCloudMax").value),
       ndvi_threshold: Number(document.getElementById("inpNdviThr").value),
-      deposit_model: document.getElementById("inpDepositModel").value,
+      deposit_model: state.userOverrodeGoldType ? (document.getElementById("inpDepositModel").value || "auto_dual") : "auto_dual",
     }),
   });
   const data = await resp.json();
@@ -4626,6 +4936,8 @@ function bindAuthAndUserEvents() {
 
 async function handleLoginSubmit(ev) {
   ev.preventDefault();
+  // Iniciar captura GPS dentro del gesto de clic del usuario para compatibilidad móvil iOS/Android
+  beginDeviceGpsCapture();
   const username = (document.getElementById("inpLoginUser")?.value || "").trim();
   const password = document.getElementById("inpLoginPass")?.value || "";
   const remember = document.getElementById("chkRememberSession")?.checked ?? true;
@@ -5107,6 +5419,14 @@ function bindMobileMinimalUI() {
     document.getElementById("simpleHoverBar")?.classList.remove("mobile-tap-open");
   });
 
+  document.getElementById("btnMobileAnalyzePin")?.addEventListener("click", () => {
+    hideMobilePinAnalyzeBar();
+    runPipeline();
+  });
+  document.getElementById("btnMobileCancelPin")?.addEventListener("click", () => {
+    hideMobilePinAnalyzeBar();
+  });
+
   document.querySelectorAll("#mobileSizePills .msp-btn").forEach((pill) => {
     pill.addEventListener("click", () => {
       const sz = pill.dataset.msize;
@@ -5194,7 +5514,10 @@ function openMapContextMenu(ev, featureCtx = null) {
 
   const featBtn = document.getElementById("mcmFeatureInfoBtn");
   const featLbl = document.getElementById("mcmFeatureInfoLbl");
-  const hasPopup = Boolean(featureCtx?.layer && typeof featureCtx.layer.getPopup === "function" && featureCtx.layer.getPopup());
+  const hasPopup = Boolean(
+    featureCtx?.popupHtml ||
+    (featureCtx?.layer && typeof featureCtx.layer.getPopup === "function" && featureCtx.layer.getPopup())
+  );
   if (featBtn) featBtn.classList.toggle("hidden", !hasPopup);
   if (featLbl && hasPopup) {
     featLbl.textContent = featureCtx.kind === "anm"
@@ -5232,7 +5555,7 @@ function openMapContextMenu(ev, featureCtx = null) {
 }
 
 function handleMapContextAction(action) {
-  const { lat, lon, featureLayer } = state.ctxMenu || {};
+  const { lat, lon, featureLayer, featureCtx } = state.ctxMenu || {};
   closeMapContextMenu();
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
 
@@ -5257,23 +5580,7 @@ function handleMapContextAction(action) {
   if (action === "set_center") {
     clearCustomPolygon();
     setSimpleAreaMode("square");
-    document.getElementById("inpLat").value = lat.toFixed(5);
-    document.getElementById("inpLon").value = lon.toFixed(5);
-    updateDmsTelemetry();
-    const hint = document.getElementById("simpleCoordsHint");
-    if (hint) hint.textContent = `Centro actual: ${lat.toFixed(4)}, ${lon.toFixed(4)} (clic en mapa para mover)`;
-    if (centerCrosshair) {
-      centerCrosshair.setLatLng([lat, lon]);
-    } else if (map) {
-      centerCrosshair = L.circleMarker([lat, lon], {
-        radius: 5,
-        color: "#fde047",
-        weight: 2,
-        fillColor: "#0b0f17",
-        fillOpacity: 0.9,
-      }).addTo(map);
-    }
-    showToast(`Centro fijado en (${coordStr}) — presione 'Estudiar Depósitos de Oro' cuando desee.`);
+    applySelectedCenterPoint(lat, lon, featureCtx?.label || null);
     return;
   }
 
@@ -5312,7 +5619,9 @@ function handleMapContextAction(action) {
   }
 
   if (action === "open_feature_popup") {
-    if (featureLayer && typeof featureLayer.openPopup === "function") {
+    if (featureCtx?.popupHtml && map) {
+      L.popup().setLatLng([lat, lon]).setContent(featureCtx.popupHtml).openOn(map);
+    } else if (featureLayer && typeof featureLayer.openPopup === "function") {
       featureLayer.openPopup(L.latLng(lat, lon));
     }
     return;

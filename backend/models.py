@@ -69,7 +69,7 @@ class AnalysisRequest(BaseModel):
     training_samples: Optional[List[TrainingSampleInput]] = None
 
     # Paso 5 & 6: Favorabilidad y Prospectividad Integrada
-    deposit_model: str = Field(default="orogenico_vetas")
+    deposit_model: str = Field(default="auto_dual")
     strict_nan: bool = False
     custom_spectral_weights: Optional[Dict[str, float]] = None
     integrated_weights: Optional[IntegratedWeights] = None

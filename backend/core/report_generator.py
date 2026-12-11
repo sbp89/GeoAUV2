@@ -493,10 +493,20 @@ def build_faithful_report_map_jpeg_b64(
     draw = ImageDraw.Draw(v_layer)
 
     if show_anm:
-        _draw_geojson_merc(
-            draw, vec.get("titulos_vigentes"), view_merc, width_px, height_px,
-            outline_rgba=(168, 85, 247, 235), width=2, fill_rgba=(168, 85, 247, 28),
-        )
+        anm_all_fc = vec.get("titulos_vigentes") or {}
+        anm_raw_list = anm_all_fc.get("features") or []
+        anm_in_list = [f for f in anm_raw_list if ((f or {}).get("properties") or {}).get("_geoau_scope") != "nearby"]
+        anm_nb_list = [f for f in anm_raw_list if ((f or {}).get("properties") or {}).get("_geoau_scope") == "nearby"]
+        if anm_nb_list:
+            _draw_geojson_merc(
+                draw, {"type": "FeatureCollection", "features": anm_nb_list}, view_merc, width_px, height_px,
+                outline_rgba=(192, 132, 252, 200), width=2, fill_rgba=(192, 132, 252, 14), dashed=True,
+            )
+        if anm_in_list:
+            _draw_geojson_merc(
+                draw, {"type": "FeatureCollection", "features": anm_in_list}, view_merc, width_px, height_px,
+                outline_rgba=(168, 85, 247, 235), width=2, fill_rgba=(168, 85, 247, 28),
+            )
     if show_runap:
         _draw_geojson_merc(
             draw, vec.get("areas_protegidas_runap"), view_merc, width_px, height_px,
@@ -749,6 +759,8 @@ def build_standalone_html_report(analysis: Dict[str, Any]) -> str:
 
     # KPI Legal / Ambiental consolidado
     anm_feats = (vec.get("titulos_vigentes") or {}).get("features") or []
+    anm_inside_feats = [f for f in anm_feats if ((f or {}).get("properties") or {}).get("_geoau_scope") != "nearby"]
+    anm_nearby_feats = [f for f in anm_feats if ((f or {}).get("properties") or {}).get("_geoau_scope") == "nearby"]
     runap_feats = (vec.get("areas_protegidas_runap") or {}).get("features") or []
     restr_feats = (vec.get("zonas_restringidas") or {}).get("features") or []
     n_runap = max(int(legal.get("environmental_restrictions_count") or 0), len(runap_feats))
@@ -759,15 +771,19 @@ def build_standalone_html_report(analysis: Dict[str, Any]) -> str:
     if (n_runap + n_ethnic) > 0:
         legal_kpi_val = "Alerta Ambiental"
         legal_kpi_col = "#b91c1c"
-        legal_kpi_sub = f"{n_runap} RUNAP / {n_ethnic} Restring. · {len(anm_feats)} título(s) ANM"
-    elif len(anm_feats) > 0:
+        legal_kpi_sub = f"{n_runap} RUNAP / {n_ethnic} Restring. · {len(anm_inside_feats)} título(s) ANM"
+    elif len(anm_inside_feats) > 0:
         legal_kpi_val = "Libre RUNAP"
         legal_kpi_col = "#1d4ed8"
-        legal_kpi_sub = f"{free_cnt} foco(s) libre(s) · {len(anm_feats)} título(s) ANM en área"
+        legal_kpi_sub = f"{free_cnt} foco(s) libre(s) · {len(anm_inside_feats)} título(s) ANM en área"
     else:
         legal_kpi_val = "Viable (Área Libre)"
         legal_kpi_col = "#065f46"
-        legal_kpi_sub = "Sin traslape RUNAP ni títulos ANM vigentes"
+        legal_kpi_sub = (
+            f"Libre en sector ({len(anm_nearby_feats)} título(s) aledaño(s))"
+            if anm_nearby_feats
+            else "Sin traslape RUNAP ni títulos ANM vigentes"
+        )
 
     # Perímetro del lote (solo si es polígono personalizado)
     lot_vertices_html = ""
@@ -858,7 +874,7 @@ def build_standalone_html_report(analysis: Dict[str, Any]) -> str:
 
     # Títulos Mineros ANM y Áreas RUNAP detalladas
     rows_anm = ""
-    for f_anm in anm_feats[:10]:
+    for f_anm in anm_inside_feats[:10]:
         pr = (f_anm or {}).get("properties") or {}
         exp = pr.get("CODIGO_EXPEDIENTE") or pr.get("NUMERO_EXPEDIENTE") or pr.get("EXPEDIENTE") or "Vigente"
         tit = pr.get("NOMBRE_DE_TITULAR") or pr.get("TITULAR") or "Concesión Minera ANM"
@@ -871,11 +887,19 @@ def build_standalone_html_report(analysis: Dict[str, Any]) -> str:
             f"<td>{html.escape(str(etapa))}</td></tr>"
         )
 
+    nearby_anm_note = (
+        f"<p style='font-size:11.5px;color:#475569;margin-top:5px;'>🔎 Se visualizan además <strong>{len(anm_nearby_feats)} título(s) minero(s) aledaño(s)</strong> en los alrededores del sector evaluado.</p>"
+        if anm_nearby_feats
+        else ""
+    )
     anm_table_html = (
-        f"<table><thead><tr><th>Expediente ANM</th><th>Titular</th><th>Minerales</th><th>Etapa / Modalidad</th></tr></thead>"
-        f"<tbody>{rows_anm}</tbody></table>"
-        if rows_anm
-        else "<p style='font-size:12px;color:#065f46;background:#ecfdf5;padding:7px 11px;border-radius:7px;'>✅ No se detectaron títulos mineros vigentes superpuestos en el catastro ANM consultado.</p>"
+        (
+            f"<table><thead><tr><th>Expediente ANM</th><th>Titular</th><th>Minerales</th><th>Etapa / Modalidad</th></tr></thead>"
+            f"<tbody>{rows_anm}</tbody></table>"
+            if rows_anm
+            else "<p style='font-size:12px;color:#065f46;background:#ecfdf5;padding:7px 11px;border-radius:7px;'>✅ No se detectaron títulos mineros vigentes superpuestos dentro del sector evaluado en el catastro ANM consultado.</p>"
+        )
+        + nearby_anm_note
     )
 
     runap_notes: List[str] = []

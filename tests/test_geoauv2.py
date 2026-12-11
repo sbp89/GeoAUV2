@@ -914,6 +914,86 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
                 _, _, _, alpha_px = im.getpixel((cx, cy))
                 self.assertEqual(alpha_px, 0, f"Esquina ({cx},{cy}) no recortada en {layer_key}")
 
+    def test_geocoder_san_miguel_and_taraza_el_quince(self) -> None:
+        r_sm = self.client.get("/api/geocode", params={"q": "San Miguel", "limit": 10})
+        self.assertEqual(r_sm.status_code, 200)
+        d_sm = r_sm.json()
+        self.assertGreaterEqual(d_sm["count"], 3)
+        self.assertTrue(any("san miguel" in f"{it['name']} {it['sub']}".lower() for it in d_sm["results"]))
+
+        r_tq = self.client.get("/api/geocode", params={"q": "Tarazá el quince", "lat": 6.1977, "lon": -75.5570, "limit": 10})
+        self.assertEqual(r_tq.status_code, 200)
+        d_tq = r_tq.json()
+        self.assertGreaterEqual(d_tq["count"], 1)
+        has_quince = any(
+            "quince" in f"{it['name']} {it['sub']}".lower() and 7.30 <= it["lat"] <= 7.55 and -75.45 <= it["lon"] <= -75.15
+            for it in d_tq["results"][:2]
+        )
+        self.assertTrue(has_quince, f"El Quince cercano a Tarazá/Valdivia no quedó en Top 2: {d_tq['results'][:4]}")
+
+    def test_surrounding_anm_titles_and_default_auto_dual(self) -> None:
+        from shapely.geometry import box as shp_box
+        from backend.models import AnalysisRequest
+        from backend.services.anm_service import ANMService
+
+        # 1. Modelo por defecto siempre automático dual
+        self.assertEqual(AnalysisRequest().deposit_model, "auto_dual")
+
+        # 2. Endpoint GeoIP de respaldo /api/client-location
+        r_none = self.client.get("/api/client-location")
+        self.assertEqual(r_none.status_code, 200)
+        self.assertFalse(r_none.json()["found"])
+
+        r_ip = self.client.get(
+            "/api/client-location",
+            headers={
+                "x-vercel-ip-latitude": "6.2442",
+                "x-vercel-ip-longitude": "-75.5812",
+                "x-vercel-ip-city": "Medell%C3%ADn",
+            },
+        )
+        self.assertEqual(r_ip.status_code, 200)
+        d_ip = r_ip.json()
+        self.assertTrue(d_ip["found"])
+        self.assertAlmostEqual(d_ip["lat"], 6.2442, delta=0.001)
+        self.assertEqual(d_ip["city"], "Medellín")
+
+        # 3. Clasificación inside vs nearby en títulos mineros ANM
+        small_bbox = [-75.2072, 7.9428, -75.2028, 7.9472]
+        surr_bbox = ANMService._expand_anm_surrounding_bbox(small_bbox)
+        self.assertGreaterEqual(surr_bbox[2] - surr_bbox[0], 0.05)
+        self.assertGreaterEqual(surr_bbox[3] - surr_bbox[1], 0.05)
+
+        roi_box = shp_box(*small_bbox)
+        fake_feats = [
+            {
+                "type": "Feature",
+                "properties": {"EXPEDIENTE": "IN-1"},
+                "geometry": {"type": "Polygon", "coordinates": [[[-75.206, 7.944], [-75.204, 7.944], [-75.204, 7.946], [-75.206, 7.946], [-75.206, 7.944]]]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"EXPEDIENTE": "OUT-1"},
+                "geometry": {"type": "Polygon", "coordinates": [[[-75.185, 7.944], [-75.180, 7.944], [-75.180, 7.946], [-75.185, 7.946], [-75.185, 7.944]]]},
+            },
+        ]
+        inside, nearby = ANMService._tag_anm_scope(fake_feats, roi_box)
+        self.assertEqual(len(inside), 1)
+        self.assertEqual(inside[0]["properties"]["_geoau_scope"], "inside")
+        self.assertEqual(len(nearby), 1)
+        self.assertEqual(nearby[0]["properties"]["_geoau_scope"], "nearby")
+
+        # 4. HTML contiene mobilePinAnalyzeBar y Tipo de Oro dentro de simpleOptionsAccordion
+        r_html = self.client.get("/")
+        self.assertEqual(r_html.status_code, 200)
+        html_txt = r_html.text
+        self.assertIn("mobilePinAnalyzeBar", html_txt)
+        self.assertIn("btnMobileAnalyzePin", html_txt)
+        acc_idx = html_txt.find('id="simpleOptionsAccordion"')
+        gold_idx = html_txt.find('id="selSimpleGoldType"')
+        self.assertGreater(acc_idx, 0)
+        self.assertGreater(gold_idx, acc_idx)
+
     def test_zero_external_system_traces_in_repository(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         forbidden_tokens = [

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime
 import math
 import os
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -101,6 +102,7 @@ from backend.utils.geo_utils import (
     point_to_bbox,
     utm_epsg_for_lonlat,
 )
+from backend.utils.geocoder import search_places_colombia
 
 
 app = FastAPI(
@@ -240,6 +242,42 @@ async def api_parse_coordinates_post(body: Dict[str, Any]) -> Dict[str, Any]:
     if not res:
         return {"found": False}
     return {"found": True, **res}
+
+
+@app.get("/api/geocode")
+async def api_geocode(
+    q: str = "",
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+    limit: int = 10,
+) -> Dict[str, Any]:
+    results = search_places_colombia(q, bias_lat=lat, bias_lon=lon, limit=limit)
+    return {"count": len(results), "results": results}
+
+
+@app.get("/api/client-location")
+async def api_client_location(request: Request) -> Dict[str, Any]:
+    """Respaldo aproximado de ubicación por cabeceras GeoIP (Vercel Edge) si el GPS del navegador demora."""
+    raw_lat = request.headers.get("x-vercel-ip-latitude")
+    raw_lon = request.headers.get("x-vercel-ip-longitude")
+    city = request.headers.get("x-vercel-ip-city") or ""
+    country = request.headers.get("x-vercel-ip-country") or ""
+    try:
+        if raw_lat is not None and raw_lon is not None:
+            lat_f = float(raw_lat)
+            lon_f = float(raw_lon)
+            if -90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0:
+                return {
+                    "found": True,
+                    "lat": round(lat_f, 5),
+                    "lon": round(lon_f, 5),
+                    "city": urllib.parse.unquote(city) if city else "",
+                    "country": country,
+                    "source": "ip",
+                }
+    except Exception:
+        pass
+    return {"found": False}
 
 
 def _default_stack_for_sensor(
