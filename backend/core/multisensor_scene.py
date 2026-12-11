@@ -412,6 +412,9 @@ def build_multisensor_cube(
         s2_b12 = cog_bands["S2_B12"]
         rgb_preview = cog_bands["RGB_PREVIEW"]
 
+        if cog_meta.get("primary_scene_id"):
+            stac_info["scene_id"] = cog_meta["primary_scene_id"]
+
         optical_source = (
             f"Reflectancia Real 16-bit Sentinel-2 L2A COG ({stac_info['scene_id']}, "
             f"{cog_meta['scenes_composited']} escena(s), ~{cog_meta['target_res_m']}m)"
@@ -429,20 +432,33 @@ def build_multisensor_cube(
 
         r_prev, g_prev, b_prev = rgb_preview[:, :, 0], rgb_preview[:, :, 1], rgb_preview[:, :, 2]
         not_ocean = bool(not is_open_ocean)
-        water_like = (scl_arr == 6) | (np.isfinite(ndwi_r) & (ndwi_r > 0.04))
-        turbid_pond_mask = not_ocean & water_like & (r_prev >= 0.060) & (g_prev >= 0.070)
+        water_like = (scl_arr == 6) | (np.isfinite(ndwi_r) & (ndwi_r > 0.02))
+        turbid_pond_mask = (
+            not_ocean
+            & water_like
+            & (r_prev >= 0.045)
+            & (g_prev >= 0.055)
+            & ((r_prev / np.maximum(b_prev, 0.01)) >= 1.05)
+        )
 
-        low_slope = (slope_deg <= 9.5) if slope_deg is not None else np.ones((grid_size, grid_size), dtype=bool)
-        urban_like = np.isfinite(s2_b2) & (s2_b2 > 0.125) & np.isfinite(cai_r) & (cai_r < 1.24)
+        low_slope = (slope_deg <= 10.5) if slope_deg is not None else np.ones((grid_size, grid_size), dtype=bool)
+        urban_like = (
+            np.isfinite(s2_b2)
+            & (s2_b2 > 0.11)
+            & np.isfinite(cai_r)
+            & (cai_r < 1.36)
+            & np.isfinite(ndvi_r)
+            & (ndvi_r < 0.25)
+        )
         bare_sediment = (
             not_ocean
             & np.isfinite(ndvi_r)
-            & (ndvi_r <= 0.25)
+            & (ndvi_r <= 0.34)
             & (~water_like)
             & (~urban_like)
             & low_slope
             & np.isfinite(s2_b11)
-            & (s2_b11 >= 0.13)
+            & (s2_b11 >= 0.095)
         )
 
         alluvial_geol = bool((sgc_metrics or {}).get("alluvial_geology_present", False))
@@ -450,8 +466,8 @@ def build_multisensor_cube(
         is_alluvial_ctx = alluvial_geol or ("aluvial" in dep_type_str) or ("placer" in dep_type_str)
         alluvial_scale = 0.92 if is_alluvial_ctx else 0.55
 
-        sed_intensity = np.clip((np.nan_to_num(s2_b11, nan=0.0) - 0.10) * 3.2, 0.25, 1.0)
-        lot_raw = np.where(bare_sediment, sed_intensity, np.where(turbid_pond_mask, 0.80, 0.0))
+        sed_intensity = np.clip((np.nan_to_num(s2_b11, nan=0.0) - 0.08) * 3.8, 0.28, 1.0)
+        lot_raw = np.where(bare_sediment, sed_intensity, np.where(turbid_pond_mask, 0.84, 0.0))
         alluvial_power = np.clip(gaussian_filter(lot_raw * alluvial_scale, sigma=0.75), 0.0, 1.0)
         alluvial_active_pct = round(100.0 * float(np.mean(alluvial_power > 0.35)), 2)
 

@@ -93,8 +93,8 @@ const MINING_PLACES_DB = [
   { name: "Cumbitara / Los Andes Sotomayor, Nariño", sub: "Vetas Auríferas Cordillera Occidental", lat: 1.6520, lon: -77.5810, model: "orogenico_vetas" },
   { name: "Suárez / Buenos Aires, Cauca", sub: "Distrito Aurífero Alto Cauca", lat: 2.9539, lon: -76.6964, model: "orogenico_vetas" },
   { name: "Guapi / Timbiquí, Cauca", sub: "Placeres Aluviales Llanura Pacífica", lat: 2.7710, lon: -77.6650, model: "aluvial_placer" },
-  { name: "Mocoa, Putumayo", sub: "Sistema Pórfido Cu-Mo-Au Andino", lat: 1.1980, lon: -76.6650, model: "porfido_au_cu" },
-  { name: "Quebradona (Jericó), Antioquia", sub: "Pórfido Cu-Au Mioceno", lat: 5.7910, lon: -75.7360, model: "porfido_au_cu" },
+  { name: "Mocoa, Putumayo", sub: "Sistema Pórfido Cu-Mo-Au Andino", lat: 1.1980, lon: -76.6650, model: "porfido" },
+  { name: "Quebradona (Jericó), Antioquia", sub: "Pórfido Cu-Au Mioceno", lat: 5.7910, lon: -75.7360, model: "porfido" },
   { name: "Gramalote (San Roque), Antioquia", sub: "Sistema Intrusivo Orogénico Au", lat: 6.4850, lon: -74.9120, model: "orogenico_vetas" },
   { name: "Potosí (Cerro Rico), Bolivia", sub: "Domo Hidrotermal Ag-Sn-Au", lat: -19.6186, lon: -65.7497, model: "epitermal_as" },
   { name: "Yanacocha (Cajamarca), Perú", sub: "Epitermal Alta Sulfuración Au", lat: -6.9760, lon: -78.5160, model: "epitermal_as" },
@@ -1241,7 +1241,16 @@ function syncSimpleSelectorsFromTechnical() {
   const depInp = document.getElementById("inpDepositModel");
   const depSimple = document.getElementById("selSimpleGoldType");
   if (depInp && depSimple) {
-    depSimple.value = depInp.value;
+    const hasDepOpt = Array.from(depSimple.options).some((o) => o.value === depInp.value);
+    if (hasDepOpt) depSimple.value = depInp.value;
+  }
+
+  const ndviTech = document.getElementById("inpNdviThr");
+  const ndviSimple = document.getElementById("rngSimpleNdvi");
+  const ndviLbl = document.getElementById("lblSimpleNdvi");
+  if (ndviTech && ndviSimple) {
+    ndviSimple.value = ndviTech.value;
+    if (ndviLbl) ndviLbl.textContent = Number(ndviTech.value).toFixed(2);
   }
 }
 
@@ -1390,9 +1399,10 @@ function attachSearchItemClicks(dd, inpEl = null) {
 function jumpToLocation(lat, lon, labelName, modelOverride, autoRun = true) {
   document.getElementById("inpLat").value = lat.toFixed(5);
   document.getElementById("inpLon").value = lon.toFixed(5);
-  if (modelOverride) {
-    document.getElementById("inpDepositModel").value = modelOverride;
-    document.getElementById("inpDepositModelQuick").value = modelOverride;
+  const effectiveModel = modelOverride || (state.simpleMode ? "auto_dual" : null);
+  if (effectiveModel) {
+    document.getElementById("inpDepositModel").value = effectiveModel;
+    document.getElementById("inpDepositModelQuick").value = effectiveModel;
     updateDepositDescription();
     syncSimpleSelectorsFromTechnical();
   }

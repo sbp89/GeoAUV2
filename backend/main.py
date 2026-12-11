@@ -534,13 +534,22 @@ def _build_field_samples_proximity(
         + (lat_span * 111320.0) / grid_size
     )
 
+    def _s_get(obj: Any, key: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
     pos_mask = np.zeros((grid_size, grid_size), dtype=bool)
     extra_occs: List[Dict[str, Any]] = []
     for i, s in enumerate(field_samples):
-        lat_v = float(getattr(s, "lat", 0.0))
-        lon_v = float(getattr(s, "lon", 0.0))
-        grade_v = getattr(s, "grade_gt", None)
-        stype = str(getattr(s, "sample_type", "positivo") or "positivo").lower()
+        raw_lat = _s_get(s, "lat", None)
+        raw_lon = _s_get(s, "lon", None)
+        if raw_lat is None or raw_lon is None:
+            continue
+        lat_v = float(raw_lat)
+        lon_v = float(raw_lon)
+        grade_v = _s_get(s, "grade_gt", None)
+        stype = str(_s_get(s, "sample_type", "positivo") or "positivo").lower()
         is_sterile = ("esteril" in stype or "negativ" in stype) or (grade_v is not None and float(grade_v) <= 0.0)
         if is_sterile:
             continue
@@ -549,7 +558,7 @@ def _build_field_samples_proximity(
             row = int(np.clip(round(((max_lat - lat_v) / lat_span) * (grid_size - 1)), 0, grid_size - 1))
             pos_mask[row, col] = True
         extra_occs.append({
-            "name": getattr(s, "label", None) or f"Muestra_Campo_{i + 1}",
+            "name": _s_get(s, "label", None) or f"Muestra_Campo_{i + 1}",
             "lat": lat_v,
             "lon": lon_v,
             "mineral": "Au",

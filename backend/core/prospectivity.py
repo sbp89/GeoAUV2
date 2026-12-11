@@ -20,12 +20,12 @@ from backend.services.sgc_service import SGCService
 # Rangos empíricos de percentil P90 de cocientes crudos (estéril -> mineralizado)
 # que calibran la amplitud real de absorción mineral antes de aceptar percentiles locales estirados.
 PHYSICAL_AMPLITUDE_RANGES: Dict[str, Tuple[float, float]] = {
-    "s2_arcilla_cai": (1.22, 1.78),
-    "s2_feox": (1.28, 2.25),
-    "s2_gossan": (1.55, 3.10),
+    "s2_arcilla_cai": (1.36, 1.92),
+    "s2_feox": (1.58, 2.30),
+    "s2_gossan": (3.70, 6.20),
     "s2_pai": (0.82, 1.28),
     "s2_ferroso": (1.25, 1.85),
-    "s2_aluvial_turbidez": (0.72, 1.18),
+    "s2_aluvial_turbidez": (1.05, 1.48),
     "l8_arcilla": (1.22, 1.76),
     "l8_feox": (1.28, 2.22),
     "l8_hidrotermal": (1.60, 3.60),
@@ -74,6 +74,8 @@ def compute_mineral_favorability(
     Calcula el mapa de Favorabilidad Espectral Mineral [0, 1] evitando doble normalización
     y aplicando compuerta física de amplitud real cuando `raw_indices` está disponible.
     """
+    if deposit_model == "porfido_au_cu":
+        deposit_model = "porfido"
     model_cfg = DEPOSIT_MODELS.get(deposit_model, DEPOSIT_MODELS["orogenico_vetas"])
 
     if custom_weights:
@@ -470,6 +472,8 @@ def compute_integrated_prospectivity(
     - `greenfield_mode=True` elimina el sesgo de cercanía a minas ya registradas para exploración virgen.
     """
     h, w = favorability_01.shape
+    if deposit_model == "porfido_au_cu":
+        deposit_model = "porfido"
     model_cfg = DEPOSIT_MODELS.get(deposit_model, DEPOSIT_MODELS["orogenico_vetas"])
     if integrated_weights:
         iw = integrated_weights
@@ -525,8 +529,9 @@ def compute_integrated_prospectivity(
             },
         }
 
-    # Aislamiento estricto: el régimen geomorfológico de baja pendiente sólo aplica a placeres aluviales
+    # Aislamiento estricto: el régimen geomorfológico de baja pendiente sólo aplica a placeres aluviales o modo auto_dual
     is_alluvial_model = deposit_model == "aluvial_placer"
+    is_auto_dual = deposit_model == "auto_dual"
     fault_prox = sgc_spatial.get("fault_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
     fault_inter = sgc_spatial.get("fault_intersection") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
     mag_prox = sgc_spatial.get("mag_prox") if sgc_spatial else np.zeros((h, w), dtype=np.float64)
@@ -534,9 +539,27 @@ def compute_integrated_prospectivity(
     default_lito = float(sgc_metrics.get("lithology_fertility_score", 0.50))
     litho_fert = sgc_spatial.get("litho_fertility") if sgc_spatial else np.full((h, w), default_lito, dtype=np.float64)
 
+    litho_class = str(sgc_metrics.get("lithology_class", "Moderada"))
+    is_sterile_basin = (not is_alluvial_model) and ("Lacustre" in litho_class or "Estéril" in litho_class)
+
+    aluv_clean_pre = (
+        np.nan_to_num(alluvial_power, nan=0.0)
+        if (alluvial_power is not None and not is_negative_control and not is_sterile_basin)
+        else np.zeros((h, w), dtype=np.float64)
+    )
+
     if is_alluvial_model:
         slope_factor = np.clip(1.0 - (slope_deg / 14.0), 0.06, 1.0)
         structural_grid = 0.70 * slope_factor + 0.30 * lineament_01
+    elif is_auto_dual:
+        slope_hard = np.clip(slope_deg / 32.0, 0.10, 1.0)
+        slope_aluv = np.clip(1.0 - (slope_deg / 14.0), 0.06, 1.0)
+        has_aluv_zone = (aluv_clean_pre >= 0.26) | (
+            (slope_deg <= 9.5) & bool(sgc_metrics.get("alluvial_geology_present", False)) & (not is_sterile_basin)
+        )
+        struct_hard = np.clip(0.54 * lineament_01 + 0.22 * slope_hard + 0.16 * fault_prox + 0.08 * fault_inter, 0.0, 1.0)
+        struct_aluv = np.clip(0.62 * slope_aluv + 0.26 * lineament_01 + 0.12 * fault_prox, 0.0, 1.0)
+        structural_grid = np.where(has_aluv_zone, np.maximum(struct_hard, struct_aluv), struct_hard)
     else:
         slope_factor = np.clip(slope_deg / 32.0, 0.10, 1.0)
         structural_grid = np.clip(
@@ -546,9 +569,6 @@ def compute_integrated_prospectivity(
         )
 
     # Campo geocientífico espacial SGC píxel a píxel [0..1] (fallas, intersecciones, litología real, geoquímica)
-    litho_class = str(sgc_metrics.get("lithology_class", "Moderada"))
-    is_sterile_basin = (not is_alluvial_model) and (litho_class == "Desfavorable / Lacustre")
-
     if greenfield_mode:
         sgc_base = 0.22
         sgc_grid = np.clip(
@@ -559,7 +579,11 @@ def compute_integrated_prospectivity(
     else:
         dep_bonus = min(0.30, 0.14 + 0.05 * sgc_metrics.get("deposit_count", 0)) if sgc_metrics.get("deposit_count", 0) > 0 else 0.0
         anom_bonus = 0.12 if sgc_metrics.get("geochemical_anomaly_present") else 0.0
-        aluv_bonus = 0.18 if (sgc_metrics.get("alluvial_geology_present") and is_alluvial_model) else 0.0
+        aluv_bonus = (
+            0.18
+            if (sgc_metrics.get("alluvial_geology_present") and (is_alluvial_model or is_auto_dual) and not is_sterile_basin)
+            else 0.0
+        )
         sgc_grid = np.clip(
             0.38 * litho_fert
             + 0.22 * fault_prox
@@ -587,14 +611,15 @@ def compute_integrated_prospectivity(
     if field_samples_prox is not None and np.any(field_samples_prox > 0.05):
         fav_work = np.clip(0.84 * fav_work + 0.16 * np.maximum(fav_work, field_samples_prox), 0.0, 1.0)
 
-    # Integración exclusiva de placeres aluviales cuando el modelo geológico seleccionado es `aluvial_placer`
+    # Integración de placeres aluviales cuando el modelo es `aluvial_placer` o `auto_dual` (aislado en roca dura explícita)
     alluvial_obs_mask = np.zeros((h, w), dtype=bool)
-    if is_alluvial_model and alluvial_power is not None and not is_negative_control:
-        aluv_clean = np.nan_to_num(alluvial_power, nan=0.0)
-        alluvial_obs_mask = aluv_clean >= 0.30
+    if (is_alluvial_model or is_auto_dual) and alluvial_power is not None and not is_negative_control and not is_sterile_basin:
+        aluv_thr = 0.30 if is_alluvial_model else 0.26
+        alluvial_obs_mask = aluv_clean_pre >= aluv_thr
+        aluv_mix = 0.86 if is_alluvial_model else 0.84
         fav_work = np.where(
             alluvial_obs_mask,
-            np.maximum(fav_work, np.clip(0.86 * aluv_clean + 0.14 * fav_work, 0.0, 1.0)),
+            np.maximum(fav_work, np.clip(aluv_mix * aluv_clean_pre + (1.0 - aluv_mix) * fav_work, 0.0, 1.0)),
             fav_work,
         )
 

@@ -136,9 +136,10 @@ def extract_prioritized_targets(
     row_lats = max_lat - (np.arange(h) + 0.5) * d_lat
     dy_m = d_lat * 111320.0
     row_areas_ha = (dy_m * (d_lon * 111320.0 * np.maximum(np.cos(np.radians(row_lats)), 0.05))) / 10000.0
+    total_roi_ha = float(np.sum(row_areas_ha) * w)
 
-    # En distritos andinos tropicales donde el bosque denso deja < 38% de ventanas de roca observable,
-    # permitir afloramientos expuestos desde max(0.35 ha, 35% de min_area_ha) sin extrapolar bajo el dosel.
+    # En distritos andinos tropicales donde el bosque denso deja < 38% de ventanas de roca observable
+    # o en predios pequeños (< 250 ha como cuadrantes 1x1 km), adaptar área mínima para capturar afloramientos reales.
     observable_ratio = float(np.mean(np.isfinite(prospectivity_01)))
     comp_areas = [float(np.sum(row_areas_ha[np.where(labeled == cid)[0]])) for cid in range(1, n_comp + 1)]
     eff_min_area_ha = float(min_area_ha)
@@ -148,6 +149,8 @@ def extract_prioritized_targets(
         relaxed_area = round(max(0.32, float(min_area_ha) * 0.25), 2)
         if max(comp_areas) >= relaxed_area:
             eff_min_area_ha = relaxed_area
+    if total_roi_ha < 250.0:
+        eff_min_area_ha = min(eff_min_area_ha, round(max(0.12, total_roi_ha * 0.0035), 2))
 
     targets: List[Dict[str, Any]] = []
     features: List[Dict[str, Any]] = []

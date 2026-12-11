@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 
 APP_NAME = "GeoAuV2"
 APP_TITLE = "GeoAuV2 — Plataforma Inteligente de Prospección Aurífera"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 SERVER_PORT = int(os.getenv("PORT", "8000"))
@@ -270,6 +270,29 @@ DISTRICT_PRESETS: List[Dict[str, Any]] = [
 
 # Modelos Metalogénicos de Yacimiento y Pesos de Favorabilidad Espectral
 DEPOSIT_MODELS: Dict[str, Dict[str, Any]] = {
+    "auto_dual": {
+        "label": "Automático Dual (Vetas de Montaña + Oro en Ríos/Aluvial)",
+        "description": "Combina detección de vetas hidrotermales en laderas/montaña con detección de terrazas, barras de grava y pozas aluviales en llanuras y ríos (<10.5°).",
+        "aster_weights": {
+            "cuarzo": 0.24,
+            "sericita": 0.22,
+            "fe3": 0.20,
+            "gossan": 0.18,
+            "caolinita": 0.16,
+        },
+        "fallback_weights": {
+            "s2_arcilla_cai": 0.28,
+            "s2_feox": 0.26,
+            "s2_aluvial_turbidez": 0.24,
+            "s2_gossan": 0.22,
+        },
+        "integrated_weights": {
+            "favorability": 0.38,
+            "structural": 0.30,
+            "geological_sgc": 0.22,
+            "geophysical": 0.10,
+        },
+    },
     "orogenico_vetas": {
         "label": "Orogénico / Vetas Mesotermales de Oro (Au-Ag)",
         "description": "Fuerte control por zonas de cizalla y fallas regionales con vetas de cuarzo-sericita-pirita y oxidación férrica.",

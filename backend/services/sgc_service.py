@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Tuple
 import urllib.parse
 import urllib.request
 
+from shapely.geometry import box as shp_box, shape as shp_shape
+
 from backend.config import (
     SGC_ANOMALIAS_GEOQ_URLS,
     SGC_DEPOSITOS_URLS,
@@ -114,6 +116,13 @@ class SGCService:
     ) -> Tuple[float, str]:
         """Evalúa la fertilidad metalogénica real de la unidad litológica SGC según el modelo de oro."""
         txt = f"{simbolo or ''} {descripcion or ''}".lower()
+        if deposit_model == "auto_dual":
+            if any(k in txt for k in ("lacustr", "turba", "diatomea", "q1-l", "q-l", "evaporit", "sal", "humedal", "arcillas, turbas")):
+                return 0.14, "Cuenca Lacustre / Sedimento Estéril"
+            f_hard, l_hard = SGCService.classify_lithology_fertility(simbolo, descripcion, "orogenico_vetas")
+            f_aluv, l_aluv = SGCService.classify_lithology_fertility(simbolo, descripcion, "aluvial_placer")
+            return (f_aluv, l_aluv) if f_aluv > f_hard else (f_hard, l_hard)
+
         if deposit_model == "aluvial_placer":
             if any(k in txt for k in ("q-al", "q-t", "qal", "q1-a", "q2-a", "n2-sc", "aluvial", "terraza", "grava", "abanico", "fluvial", "cauce")):
                 return 0.90, "Unidad Aluvial / Terraza Cuaternaria"
@@ -274,25 +283,37 @@ class SGCService:
         alluvial_present = False
         alluvial_unit = None
         lito_enriched: List[Dict[str, Any]] = []
-        fert_scores: List[float] = []
+        weighted_ferts: List[Tuple[float, float]] = []
         dominant_litho = None
-        best_fert_seen = -1.0
+        max_area_seen = -1.0
+        roi_box = shp_box(bbox[0], bbox[1], bbox[2], bbox[3])
 
         for lito in litologia_features:
             props = dict(lito.get("properties") or {})
             uc = str(props.get("SimboloUC") or props.get("SIMBOLO") or "")
             desc = str(props.get("Descripcion") or props.get("DESCRIPCION") or "")
             fert_score, fert_lbl = SGCService.classify_lithology_fertility(uc, desc, deposit_model)
-            fert_scores.append(fert_score)
+
+            w_area = 1.0
+            geom = lito.get("geometry")
+            if geom:
+                try:
+                    g_shp = shp_shape(geom)
+                    if not g_shp.is_empty:
+                        w_area = max(float(roi_box.intersection(g_shp).area), 1e-12)
+                except Exception:
+                    w_area = 1.0
+
+            weighted_ferts.append((fert_score, w_area))
             props["fertility_score"] = fert_score
             props["fertility_label"] = fert_lbl
             lito_enriched.append({
                 "type": "Feature",
                 "properties": props,
-                "geometry": lito.get("geometry"),
+                "geometry": geom,
             })
-            if fert_score > best_fert_seen:
-                best_fert_seen = fert_score
+            if w_area > max_area_seen:
+                max_area_seen = w_area
                 dominant_litho = f"{uc}: {desc[:72]}".strip(": ")
 
             if any(k in uc for k in ("Q-al", "Q-t", "Qal", "N2-Sc", "Q1-a", "Q2-a")) or any(
@@ -303,8 +324,9 @@ class SGCService:
                     if alluvial_unit is None:
                         alluvial_unit = f"{uc}: {desc[:68]}".strip(": ")
 
-        if fert_scores:
-            litho_score_mean = round(sum(fert_scores) / len(fert_scores), 3)
+        if weighted_ferts:
+            total_w = sum(w for _, w in weighted_ferts) or 1.0
+            litho_score_mean = round(sum(s * w for s, w in weighted_ferts) / total_w, 3)
             if litho_score_mean >= 0.65:
                 litho_class = "Favorable"
             elif litho_score_mean <= 0.25:

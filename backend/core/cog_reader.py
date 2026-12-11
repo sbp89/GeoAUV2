@@ -259,6 +259,7 @@ def fetch_sentinel2_l2a_cog_cube(
         assets = feat.get("assets") or {}
         if not epsg or not all(ak in assets for _, ak, _ in band_specs):
             return None
+        boa_already_applied = bool(props.get("earthsearch:boa_offset_applied", False))
 
         tr = Transformer.from_crs("EPSG:4326", f"EPSG:{int(epsg)}", always_xy=True)
         xs, ys = zip(
@@ -276,17 +277,21 @@ def fetch_sentinel2_l2a_cog_cube(
             href = asset.get("href", "")
             if not href.startswith("http"):
                 return out_key, None
-            arr = read_cog_Projected_window(
-                url=href,
-                xmin=xmin,
-                ymin=ymin,
-                xmax=xmax,
-                ymax=ymax,
-                out_size=grid_size,
-                target_res_m=target_res_m,
-                is_categorical=is_cat,
-                timeout=4.0,
-            )
+            arr = None
+            try:
+                arr = read_cog_Projected_window(
+                    url=href,
+                    xmin=xmin,
+                    ymin=ymin,
+                    xmax=xmax,
+                    ymax=ymax,
+                    out_size=grid_size,
+                    target_res_m=target_res_m,
+                    is_categorical=is_cat,
+                    timeout=4.8,
+                )
+            except Exception:
+                arr = None
             if arr is None:
                 return out_key, None
             if is_cat:
@@ -294,16 +299,23 @@ def fetch_sentinel2_l2a_cog_cube(
 
             rb = (asset.get("raster:bands") or [{}])[0]
             scale = float(rb.get("scale", 0.0001))
-            offset = float(rb.get("offset", 0.0))
+            raw_offset = float(rb.get("offset", 0.0))
             nodata = float(rb.get("nodata", 0.0))
 
             valid_dn = np.isfinite(arr) & (arr != nodata) & (arr > 0.0)
+            # Evitar doble descuento radiométrico (-0.1) cuando Element84 ya ajustó BOA o DN p10 < 950
+            if boa_already_applied:
+                eff_offset = 0.0
+            elif raw_offset < -0.05 and np.any(valid_dn) and float(np.percentile(arr[valid_dn], 10)) < 950.0:
+                eff_offset = 0.0
+            else:
+                eff_offset = raw_offset
+
             refl = np.full_like(arr, np.nan, dtype=np.float64)
-            refl[valid_dn] = arr[valid_dn] * scale + offset
-            # Descartar sobrecorrección atmosférica Rayleigh Sen2Cor (<= 0.008) o saturación defectuosa (> 1.05)
-            bad = (~np.isfinite(refl)) | (refl <= 0.008) | (refl > 1.05)
+            refl[valid_dn] = arr[valid_dn] * scale + eff_offset
+            bad = (~np.isfinite(refl)) | (refl <= 0.001) | (refl > 1.05)
             refl[bad] = np.nan
-            return out_key, np.clip(refl, 0.008, 1.0)
+            return out_key, np.clip(refl, 0.001, 1.0)
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             loaded = dict(pool.map(_worker, band_specs))
@@ -312,36 +324,62 @@ def fetch_sentinel2_l2a_cog_cube(
             return None
         return {k: v for k, v in loaded.items() if v is not None}
 
+    def _compute_bad_mask(d: Dict[str, np.ndarray]) -> np.ndarray:
+        scl = np.nan_to_num(d["SCL"], nan=0.0).round().astype(int)
+        scl_bad = np.isin(scl, [0, 1, 3, 8, 9, 10, 11])
+        band_bad = (~np.isfinite(d["S2_B4"])) | (~np.isfinite(d["S2_B8"])) | (~np.isfinite(d["S2_B11"]))
+        return scl_bad | band_bad
+
+    http_features = [
+        f for f in stac_features
+        if all(str((f.get("assets") or {}).get(ak, {}).get("href", "")).startswith("http") for _, ak, _ in band_specs)
+    ]
+    if not http_features:
+        return None
+
     try:
-        primary_feat = stac_features[0]
-        primary_data = _load_single_feature(primary_feat)
-        if primary_data is None:
+        primary_feat: Optional[Dict[str, Any]] = None
+        primary_data: Optional[Dict[str, np.ndarray]] = None
+        best_bad_pct = 101.0
+        used_idx = 0
+
+        for idx, cand_feat in enumerate(http_features[:3]):
+            cand_data = _load_single_feature(cand_feat)
+            if cand_data is None:
+                continue
+            cand_bad_pct = 100.0 * float(np.mean(_compute_bad_mask(cand_data)))
+            if cand_bad_pct < best_bad_pct:
+                best_bad_pct = cand_bad_pct
+                primary_feat = cand_feat
+                primary_data = cand_data
+                used_idx = idx
+            if cand_bad_pct < 95.0:
+                break
+
+        if primary_data is None or primary_feat is None:
             return None
 
-        scl_1 = np.nan_to_num(primary_data["SCL"], nan=0.0).round().astype(int)
-        # Clases defectuosas/nubes/sombras de nube ESA SCL: 0=NoData, 1=Saturado, 3=Sombra Nube, 8/9=Nube, 10=Cirro, 11=Nieve
-        cloud_or_bad = np.isin(scl_1, [0, 1, 3, 8, 9, 10, 11])
+        remaining_feats = [f for j, f in enumerate(http_features) if j != used_idx]
+        cloud_or_bad = _compute_bad_mask(primary_data)
         cloud_pct = 100.0 * float(np.mean(cloud_or_bad))
         scenes_composited = 1
 
-        # Composición multitemporal automática sobre hasta 3 escenas adicionales (total 4) si persisten nubes (> 5%)
-        if cloud_pct > 5.0 and len(stac_features) >= 2:
-            for extra_feat in stac_features[1:4]:
+        # Composición multitemporal automática sobre hasta 3 escenas adicionales (total 4) si persisten nubes/huecos (> 5%)
+        if cloud_pct > 5.0 and remaining_feats:
+            for extra_feat in remaining_feats[:3]:
                 if cloud_pct <= 3.0:
                     break
                 sec_data = _load_single_feature(extra_feat)
                 if sec_data is None:
                     continue
-                scl_2 = np.nan_to_num(sec_data["SCL"], nan=0.0).round().astype(int)
-                clean_2 = ~np.isin(scl_2, [0, 1, 3, 8, 9, 10, 11])
+                clean_2 = ~_compute_bad_mask(sec_data)
                 patch_mask = cloud_or_bad & clean_2
                 if np.any(patch_mask):
                     for k in ("S2_B2", "S2_B3", "S2_B4", "S2_B8", "S2_B8A", "S2_B11", "S2_B12"):
                         primary_data[k] = np.where(patch_mask, sec_data[k], primary_data[k])
                     primary_data["SCL"] = np.where(patch_mask, sec_data["SCL"], primary_data["SCL"])
                     scenes_composited += 1
-                    scl_now = np.nan_to_num(primary_data["SCL"], nan=0.0).round().astype(int)
-                    cloud_or_bad = np.isin(scl_now, [0, 1, 3, 8, 9, 10, 11])
+                    cloud_or_bad = _compute_bad_mask(primary_data)
                     cloud_pct = 100.0 * float(np.mean(cloud_or_bad))
 
         scl_final = np.nan_to_num(primary_data["SCL"], nan=0.0).round().astype(int)
@@ -362,6 +400,7 @@ def fetch_sentinel2_l2a_cog_cube(
         primary_data["RGB_PREVIEW"] = rgb_preview
         meta = {
             "cog_real": True,
+            "primary_scene_id": str(primary_feat.get("id", "")),
             "scenes_composited": scenes_composited,
             "target_res_m": round(target_res_m, 1),
             "scl_cloud_masked_pct": round(100.0 * float(np.mean(cloud_final_mask)), 2),

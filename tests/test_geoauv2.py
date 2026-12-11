@@ -34,8 +34,9 @@ from backend.core.targets_validation import (
     extract_prioritized_targets,
     validate_targets_statistically,
 )
-from backend.main import app
+from backend.main import _build_field_samples_proximity, app
 from backend.services.sgc_service import SGCService
+from backend.utils.geo_utils import point_to_bbox
 
 
 class TestGeoAuV2CoreAndAPI(unittest.TestCase):
@@ -228,7 +229,7 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         r_health = self.client.get("/api/health")
         self.assertEqual(r_health.status_code, 200)
         self.assertEqual(r_health.json()["system"], "GeoAuV2")
-        self.assertEqual(r_health.json()["version"], "2.4.0")
+        self.assertEqual(r_health.json()["version"], "2.4.1")
 
         r_cat = self.client.get("/api/catalog")
         self.assertEqual(r_cat.status_code, 200)
@@ -399,6 +400,54 @@ class TestGeoAuV2CoreAndAPI(unittest.TestCase):
         d_gf = r_gf.json()
         self.assertTrue(d_gf["metadata"]["greenfield_mode"])
         self.assertEqual(d_gf["metadata"]["field_samples_count"], 1)
+
+    def test_v241_radiometry_fix_auto_dual_riocauca_and_field_samples(self) -> None:
+        # 1. Coordenada real del usuario en Río Cauca (7.4115, -75.3007) en 1x1 km y 4x4 km con auto_dual
+        for sz in (1.0, 4.0):
+            r_rc = self.client.post("/api/analyze", json={
+                "lat": 7.4115,
+                "lon": -75.3007,
+                "roi_size_km": sz,
+                "deposit_model": "auto_dual",
+                "ndvi_threshold": 0.50,
+                "save_to_cloud": False,
+            })
+            self.assertEqual(r_rc.status_code, 200)
+            d_rc = r_rc.json()
+            ms = d_rc["diagnostics"]["mask_stats"]
+            self.assertLess(ms["cloud_nodata_pct"], 25.0)
+            self.assertGreaterEqual(ms["valid_rock_soil_pct"], 6.0)
+            ps = d_rc["prospectivity_summary"]
+            self.assertTrue(ps["gold_verdict"]["has_gold_evidence"])
+            ev_pct = sum(
+                float(t["pct_of_roi"]) for t in ps["color_scale_tiers"] if t["tier_id"] != "sin_evidencia"
+            )
+            self.assertTrue(len(d_rc["targets"]) >= 1 or ev_pct > 3.0)
+
+        # 2. Bogotá en modo auto_dual debe seguir clasificando SIN_EVIDENCIA por litología lacustre Q1-l
+        r_bog_dual = self.client.post("/api/analyze", json={
+            "preset_id": "bogota_control",
+            "lat": 4.7500,
+            "lon": -74.1200,
+            "roi_size_km": 4.0,
+            "deposit_model": "auto_dual",
+            "save_to_cloud": False,
+        })
+        self.assertEqual(r_bog_dual.status_code, 200)
+        d_bog_dual = r_bog_dual.json()
+        self.assertFalse(d_bog_dual["prospectivity_summary"]["gold_verdict"]["has_gold_evidence"])
+        self.assertEqual(d_bog_dual["prospectivity_summary"]["gold_verdict"]["level_code"], "SIN_EVIDENCIA")
+
+        # 3. _build_field_samples_proximity con dicts y objetos Pydantic
+        bbox_seg = point_to_bbox(7.0792, -74.6988, 4.0)
+        prox, occs = _build_field_samples_proximity(
+            [{"lat": 7.0792, "lon": -74.6988, "grade_gt": 5.0, "label": "M_Dict"}],
+            bbox_seg,
+            88,
+        )
+        self.assertIsNotNone(prox)
+        self.assertGreaterEqual(float(np.max(prox)), 0.90)
+        self.assertEqual(len(occs), 1)
 
     def test_auth_login_and_user_creation_lifecycle(self) -> None:
         # 1. Sin token debe rechazar acceso a /api/auth/me y /api/auth/users
